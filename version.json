@@ -1,22 +1,22 @@
 {
   "android": {
-    "versionCode": 5,
-    "versionName": "1.3.0",
-    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/app-debug.apk",
+    "versionCode": 6,
+    "versionName": "1.4.0",
+    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/app-debug.apk",
     "apkUrls": [
-      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/app-debug.apk",
-      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/app-debug.apk"
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/app-debug.apk",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/app-debug.apk"
     ],
-    "notes": "新增蓝牙洗浴：生活页洗浴卡，绑定洗浴终端、蓝牙连接开阀、使用中看金额和时长、结束自动上传记录。洗浴和热水是两套，互不影响。"
+    "notes": "修复蓝牙洗浴点开始使用后断开的问题；新增校园卡充值（银盛H5，支付宝付款），首页余额旁和生活页可充值。"
   },
   "ios": {
-    "version": "1.3.0",
-    "build": 5,
-    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/Yige-unsigned.ipa",
+    "version": "1.4.0",
+    "build": 6,
+    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/Yige-unsigned.ipa",
     "ipaUrls": [
-      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/Yige-unsigned.ipa",
-      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.3.0/Yige-unsigned.ipa"
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/Yige-unsigned.ipa",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.0/Yige-unsigned.ipa"
     ],
-    "notes": "新增蓝牙洗浴：生活页洗浴卡，绑定洗浴终端、蓝牙连接开阀、使用中看金额和时长、结束自动上传记录。洗浴和热水是两套，互不影响。"
+    "notes": "修复蓝牙洗浴点开始使用后断开的问题；新增校园卡充值（银盛H5，支付宝付款），首页余额旁和生活页可充值。"
   }
 }
