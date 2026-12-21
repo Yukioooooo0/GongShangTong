@@ -291,11 +291,11 @@ final class AppState: ObservableObject {
                 } catch let retryError where retryError.isCancellationSignal {
                     return
                 } catch {
-                    if let wanxiao = retryError as? WanxiaoError,
+                    if let wanxiao = error as? WanxiaoError,
                        wanxiao.isAuthExpired {
                         markSessionExpired()
                     } else {
-                        errorMessage = retryError.userFacingMessage
+                        errorMessage = error.userFacingMessage
                     }
                     return
                 }
