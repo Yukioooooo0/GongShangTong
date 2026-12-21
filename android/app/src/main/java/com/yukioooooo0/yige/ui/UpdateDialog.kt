@@ -70,6 +70,10 @@ class UpdateController(
     var downloading by mutableStateOf(false)
         private set
 
+    /** 下载切备用线路时的中文提示（显示在进度弹窗里）。 */
+    var downloadNote by mutableStateOf<String?>(null)
+        private set
+
     /** 需要先去设置开启安装权限（非空时弹引导弹窗，值为待更新版本）。 */
     var permissionGuideFor by mutableStateOf<UpdateInfo?>(null)
         private set
@@ -176,11 +180,14 @@ class UpdateController(
         if (downloading) return
         downloading = true
         downloadPercent = null
+        downloadNote = null
         downloadJob = scope.launch {
             try {
-                val apk = UpdateChecker.downloadApk(context, info) { percent ->
-                    downloadPercent = percent
-                }
+                val apk = UpdateChecker.downloadApk(
+                    context, info,
+                    onProgress = { percent -> downloadPercent = percent },
+                    onSourceSwitch = { note -> downloadNote = note },
+                )
                 downloading = false
                 try {
                     context.startActivity(UpdateChecker.installIntent(context, apk))
@@ -324,7 +331,10 @@ fun UpdateDialogs(controller: UpdateController) {
                             trackColor = t.primary.copy(alpha = 0.15f),
                         )
                         Spacer(Modifier.height(10.dp))
-                        Text("$percent%", color = t.textSecondary, fontSize = 15.sp)
+                        Text(
+                            controller.downloadNote?.let { "$percent% · $it" } ?: "$percent%",
+                            color = t.textSecondary, fontSize = 15.sp,
+                        )
                     } else {
                         LinearProgressIndicator(
                             modifier = Modifier.fillMaxWidth(),
@@ -332,7 +342,10 @@ fun UpdateDialogs(controller: UpdateController) {
                             trackColor = t.primary.copy(alpha = 0.15f),
                         )
                         Spacer(Modifier.height(10.dp))
-                        Text("正在下载…", color = t.textSecondary, fontSize = 15.sp)
+                        Text(
+                            controller.downloadNote ?: "正在下载…",
+                            color = t.textSecondary, fontSize = 15.sp,
+                        )
                     }
                 }
             },

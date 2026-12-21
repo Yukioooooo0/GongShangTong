@@ -26,7 +26,8 @@ import kotlin.coroutines.resumeWithException
 data class UpdateInfo(
     val versionCode: Long,
     val versionName: String,
-    val apkUrl: String,
+    /** 多源下载地址（镜像在前、直连在后），逐个尝试。 */
+    val apkUrls: List<String>,
     val notes: String,
 )
 
@@ -41,15 +42,29 @@ sealed interface UpdateCheckResult {
 }
 
 /**
- * 内置更新检查：读 GitHub 上的 version.json，对比 versionCode。
- * 更新源：https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json
- * 结构 {"android":{"versionCode":2,"versionName":"1.1.0","apkUrl":"https://...","notes":"..."},...}
- * 版本号约定见仓库 README：每发一版 versionCode +1、versionName 递增，并同步更新 version.json。
+ * 内置更新检查：读 version.json 对比 versionCode。
+ * GitHub 在国内常连不上，version.json 与安装包下载都多源备用、逐个尝试：
+ * jsDelivr 镜像 → 公共 GitHub 加速镜像 → GitHub 直连，每源超时即切下一个。
+ * version.json 结构 {"android":{"versionCode":4,"versionName":"1.2.1",
+ * "apkUrl":"https://...","apkUrls":["https://镜像/...","https://直连/..."],"notes":"..."},...}
+ * apkUrl 字符串字段保留给旧版 App 解析；新版优先用 apkUrls 数组，
+ * 数组缺失时按 apkUrl 自动生成镜像变体。版本号约定见仓库 README。
  */
 object UpdateChecker {
 
-    private const val VERSION_URL =
-        "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json"
+    /** version.json 多源（2026-12-21 实测可达），依次尝试。 */
+    private val VERSION_URLS = listOf(
+        "https://cdn.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json",
+        "https://gh.llkk.cc/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+        "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+    )
+
+    /** 给 GitHub 直连链接加的加速镜像前缀（实测可达），生成下载备用源。 */
+    private val MIRROR_PREFIXES = listOf(
+        "https://gh.llkk.cc/",
+        "https://gh-proxy.com/",
+    )
     private const val PREFS_NAME = "yige-update"
     private const val KEY_LAST_CHECK_AT = "last_check_at"
     private const val KEY_SKIPPED_VERSION_CODE = "skipped_version_code"
@@ -125,38 +140,70 @@ object UpdateChecker {
         }
     }
 
+    /** 逐个源拉 version.json，哪个通了用哪个；全失败抛错（UI 给中文提示）。 */
     private suspend fun fetchLatest(): UpdateInfo = withContext(Dispatchers.IO) {
-        // raw.githubusercontent 有 CDN 缓存，加时间戳绕过，避免刚发版查不到。
+        var lastError: Exception? = null
+        for (source in VERSION_URLS) {
+            try {
+                return@withContext fetchFrom(source)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IOException("all sources failed")
+    }
+
+    private fun fetchFrom(source: String): UpdateInfo {
+        // 加时间戳绕过 CDN 缓存，避免刚发版查不到；每源 8 秒超时，卡住就切下一个。
+        val separator = if (source.contains('?')) '&' else '?'
         val request = Request.Builder()
-            .url("$VERSION_URL?t=${System.currentTimeMillis()}")
+            .url("$source${separator}t=${System.currentTimeMillis()}")
             .header("Cache-Control", "no-cache")
             .build()
-        http.newCall(request).execute().use { response ->
+        val client = http.newBuilder().callTimeout(8, TimeUnit.SECONDS).build()
+        client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw IOException("http ${response.code}")
             val body = response.body?.string() ?: throw IOException("empty body")
             val android = JSONObject(body).optJSONObject("android")
                 ?: throw IOException("no android node")
-            val apkUrl = android.optString("apkUrl")
             // 只接受 HTTPS 下载地址，防止更新源被改后下到明文包。
-            if (!apkUrl.startsWith("https://")) throw IOException("bad apk url")
-            UpdateInfo(
+            val urls = mutableListOf<String>()
+            val array = android.optJSONArray("apkUrls")
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val url = array.optString(i)
+                    if (url.startsWith("https://")) urls.add(url)
+                }
+            }
+            val apkUrl = android.optString("apkUrl")
+            if (urls.isEmpty() && apkUrl.startsWith("https://")) {
+                // 旧格式只有 apkUrl：自动生成镜像变体，镜像在前、直连兜底。
+                MIRROR_PREFIXES.forEach { urls.add(it + apkUrl) }
+                urls.add(apkUrl)
+            }
+            if (urls.isEmpty()) throw IOException("bad apk url")
+            return UpdateInfo(
                 versionCode = android.optLong("versionCode", -1L),
                 versionName = android.optString("versionName"),
-                apkUrl = apkUrl,
+                apkUrls = urls.distinct(),
                 notes = android.optString("notes"),
             )
         }
     }
 
     /**
-     * 下载 APK 到缓存目录，[onProgress] 回调 0..100 的百分比，
-     * 服务端没给总大小时回调 null（不确定进度）。可取消：取消时中断网络请求并删半成品。
-     * 失败抛中文 [AppException]。
+     * 下载 APK 到缓存目录，多源逐个尝试：某源失败自动切下一个，
+     * 进度重置并通过 [onSourceSwitch] 给中文提示（第几个源/共几个）。
+     * [onProgress] 回调 0..100 的百分比，服务端没给总大小时回调 null。
+     * 可取消：取消时中断网络请求并删半成品。全部源失败抛中文 [AppException]。
      */
     suspend fun downloadApk(
         context: Context,
         info: UpdateInfo,
         onProgress: (Int?) -> Unit,
+        onSourceSwitch: (String) -> Unit = {},
     ): File {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val target = File(dir, "yige-${info.versionCode}.apk")
@@ -164,65 +211,24 @@ object UpdateChecker {
         // 清掉旧版本残留，避免缓存越积越大。
         dir.listFiles()?.forEach { if (it != target && it != part) it.delete() }
 
-        val request = Request.Builder().url(info.apkUrl).build()
-        try {
-            suspendCancellableCoroutine<Unit> { cont ->
-                val call = http.newCall(request)
-                cont.invokeOnCancellation { call.cancel() }
-                call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isActive) cont.resumeWithException(e)
-                    }
-
-                    override fun onResponse(call: Call, response: Response) {
-                        try {
-                            response.use {
-                                if (!it.isSuccessful) {
-                                    throw IOException("http ${it.code}")
-                                }
-                                val body = it.body ?: throw IOException("empty body")
-                                val total = body.contentLength()
-                                var downloaded = 0L
-                                var lastPercent = -1
-                                body.byteStream().use { input ->
-                                    part.outputStream().use { output ->
-                                        val buffer = ByteArray(64 * 1024)
-                                        while (true) {
-                                            val read = input.read(buffer)
-                                            if (read < 0) break
-                                            output.write(buffer, 0, read)
-                                            downloaded += read
-                                            val percent = if (total > 0) {
-                                                (downloaded * 100 / total).toInt()
-                                                    .coerceIn(0, 100)
-                                            } else {
-                                                null
-                                            }
-                                            if (percent != lastPercent) {
-                                                lastPercent = percent ?: -1
-                                                onProgress(percent)
-                                            }
-                                        }
-                                    }
-                                }
-                                if (downloaded <= 0 ||
-                                    (total > 0 && downloaded != total)
-                                ) {
-                                    throw IOException("incomplete download")
-                                }
-                            }
-                            if (cont.isActive) cont.resume(Unit)
-                        } catch (e: Exception) {
-                            if (cont.isActive) cont.resumeWithException(e)
-                        }
-                    }
-                })
+        var downloaded = false
+        for ((index, url) in info.apkUrls.withIndex()) {
+            if (index > 0) {
+                onProgress(null)
+                onSourceSwitch("当前线路不通，正在换备用线路（${index + 1}/${info.apkUrls.size}）…")
             }
-        } catch (e: CancellationException) {
-            part.delete()
-            throw e
-        } catch (e: Exception) {
-            part.delete()
+            try {
+                downloadFrom(url, part, onProgress)
+                downloaded = true
+                break
+            } catch (e: CancellationException) {
+                part.delete()
+                throw e
+            } catch (e: Exception) {
+                part.delete()
+            }
+        }
+        if (!downloaded) {
             throw AppException("下载失败，请检查网络后重试")
         }
 
@@ -237,6 +243,68 @@ object UpdateChecker {
             throw AppException("下载失败，请检查网络后重试")
         }
         return target
+    }
+
+
+    /** 从单个源下载到 [part]；失败抛异常，由调用方切下一个源。连接 10 秒超时。 */
+    private suspend fun downloadFrom(url: String, part: File, onProgress: (Int?) -> Unit) {
+        val request = Request.Builder().url(url).build()
+        val client = http.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .build()
+        suspendCancellableCoroutine<Unit> { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use {
+                            if (!it.isSuccessful) {
+                                throw IOException("http ${it.code}")
+                            }
+                            val body = it.body ?: throw IOException("empty body")
+                            val total = body.contentLength()
+                            var downloaded = 0L
+                            var lastPercent = -1
+                            body.byteStream().use { input ->
+                                part.outputStream().use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        val read = input.read(buffer)
+                                        if (read < 0) break
+                                        output.write(buffer, 0, read)
+                                        downloaded += read
+                                        val percent = if (total > 0) {
+                                            (downloaded * 100 / total).toInt()
+                                                .coerceIn(0, 100)
+                                        } else {
+                                            null
+                                        }
+                                        if (percent != lastPercent) {
+                                            lastPercent = percent ?: -1
+                                            onProgress(percent)
+                                        }
+                                    }
+                                }
+                            }
+                            if (downloaded <= 0 ||
+                                (total > 0 && downloaded != total)
+                            ) {
+                                throw IOException("incomplete download")
+                            }
+                        }
+                        if (cont.isActive) cont.resume(Unit)
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+                }
+            })
+        }
     }
 
     /** 是否已允许本 App 安装未知来源应用（REQUEST_INSTALL_PACKAGES 的实际开关）。 */

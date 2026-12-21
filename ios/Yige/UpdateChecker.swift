@@ -4,7 +4,8 @@ import SwiftUI
 struct UpdateInfo: Identifiable {
     let version: String
     let build: Int
-    let ipaURL: URL
+    /// 多源下载地址（镜像在前、直连在后），打开前逐个探测可用源。
+    let ipaURLs: [URL]
     let notes: String
 
     var id: Int { build }
@@ -14,11 +15,23 @@ struct UpdateInfo: Identifiable {
 ///
 /// 更新源是公开仓库 GongShangTong 的 version.json，只读 ios 字段；
 /// 以 build（CURRENT_PROJECT_VERSION）大小判断是否有新版，
-/// version 只用于展示。检查失败一律由调用方决定静默还是中文提示，
-/// 这里不把任何英文错误带到界面上。
+/// version 只用于展示。GitHub 在国内常连不上，version.json 与下载
+/// 链接都多源备用、逐个尝试。检查失败一律由调用方决定静默还是
+/// 中文提示，这里不把任何英文错误带到界面上。
 enum UpdateService {
-    private static let versionURL = URL(
-        string: "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json")!
+    /// version.json 多源（2026-12-21 实测可达），依次尝试，每源 8 秒超时。
+    private static let versionURLs = [
+        "https://cdn.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json",
+        "https://gh.llkk.cc/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+        "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+    ].compactMap { URL(string: $0) }
+
+    /// 给 GitHub 直连链接加的加速镜像前缀（实测可达），生成下载备用源。
+    private static let mirrorPrefixes = [
+        "https://gh.llkk.cc/",
+        "https://gh-proxy.com/",
+    ]
     private static let lastCheckKey = "update-last-check-at"
     /// 已「跳过此版本」的 build 号；静默检查不再提醒它及更低版本。
     private static let skippedBuildKey = "update-skipped-build"
@@ -38,6 +51,7 @@ enum UpdateService {
             let version: String
             let build: Int
             let ipaUrl: String
+            let ipaUrls: [String]?
             let notes: String?
         }
         let ios: IOS
@@ -47,21 +61,59 @@ enum UpdateService {
     /// 这里不要过滤已跳过的版本：账号页手动检查即使跳过过也要弹窗，
     /// 跳过过滤只做在启动静默检查里。
     static func fetchUpdate() async throws -> UpdateInfo? {
-        var request = URLRequest(url: versionURL)
+        var lastError: Error = URLError(.badServerResponse)
+        for source in versionURLs {
+            do {
+                return try await fetchUpdate(from: source)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private static func fetchUpdate(from source: URL) async throws -> UpdateInfo? {
+        // 加时间戳绕过 CDN 缓存，避免刚发版查不到。
+        var components = URLComponents(url: source, resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(
+            name: "t", value: String(Int(Date().timeIntervalSince1970)))]
+        var request = URLRequest(url: components?.url ?? source)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
         let ios = try JSONDecoder().decode(Payload.self, from: data).ios
         guard ios.build > currentBuild else { return nil }
-        // 只打开 https 下载链接，链接不合法按检查失败处理。
-        guard let url = URL(string: ios.ipaUrl), url.scheme == "https" else {
-            throw URLError(.badURL)
+        // 只打开 https 下载链接；优先 ipaUrls 数组，缺失时按 ipaUrl
+        // 自动生成镜像变体（镜像在前、直连兜底），兼容旧格式。
+        var rawURLs = (ios.ipaUrls ?? []).filter { $0.hasPrefix("https://") }
+        if rawURLs.isEmpty, ios.ipaUrl.hasPrefix("https://") {
+            rawURLs = mirrorPrefixes.map { $0 + ios.ipaUrl } + [ios.ipaUrl]
         }
+        var seen = Set<String>()
+        let urls = rawURLs.filter { seen.insert($0).inserted }
+            .compactMap { URL(string: $0) }
+        guard !urls.isEmpty else { throw URLError(.badURL) }
         return UpdateInfo(version: ios.version, build: ios.build,
-                          ipaURL: url, notes: ios.notes ?? "")
+                          ipaURLs: urls, notes: ios.notes ?? "")
+    }
+
+    /// 打开下载链接前逐个探测（HEAD，6 秒超时），返回第一个通的；
+    /// 全不通时返回直连链接让浏览器自己试，不把用户卡死在 App 里。
+    static func reachableDownloadURL(from urls: [URL]) async -> URL? {
+        for url in urls {
+            var request = URLRequest(url: url)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 6
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<400).contains(http.statusCode) {
+                return url
+            }
+        }
+        return urls.last
     }
 
     /// 启动静默检查：每天最多一次，失败完全静默（返回 nil）。
@@ -122,7 +174,15 @@ private struct UpdateAlertModifier: ViewModifier {
         ) {
             // 三个按钮常驻（不随 update 变 nil 而消失），关弹窗动画中不闪空。
             Button("立即更新") {
-                if let info = update { openURL(info.ipaURL) }
+                if let info = update {
+                    // 先探测哪个源能通再打开，避免跳到打不开的 GitHub 页面。
+                    Task {
+                        if let url = await UpdateService.reachableDownloadURL(
+                            from: info.ipaURLs) {
+                            openURL(url)
+                        }
+                    }
+                }
             }
             // 跳过本次是原「稍后」的替代，作 cancel：无障碍退出手势也走它，
             // 只推迟到下次启动，不会误跳过整个版本。

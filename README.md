@@ -26,16 +26,22 @@ GongShangTong/
 ## 内置更新检查
 
 两端 App 启动时静默检查（每天最多一次）、账号页可手动「检查更新」，拉取本仓库根目录的
-`version.json`（`https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json`）对比版本：
-安卓比 `android.versionCode`，iOS 比 `ios.build`（即 CURRENT_PROJECT_VERSION）。
+`version.json` 对比版本：安卓比 `android.versionCode`，iOS 比 `ios.build`（即 CURRENT_PROJECT_VERSION）。
 有新版弹窗显示 `notes`，可选「立即更新」/「跳过本次更新」/「跳过此版本」。
 
-`version.json` 结构：
+GitHub 在国内常连不上，检查与下载都多源备用、逐个尝试（每源 6–8 秒超时）：
+`version.json` 依次试 jsDelivr 镜像（`cdn.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json`）、
+公共加速镜像（`gh.llkk.cc`、`gh-proxy.com` 前缀的 raw 链接）、GitHub raw 直连；
+安装包下载依次试 `apkUrls`/`ipaUrls` 数组里的镜像链接，最后直连
+（安卓下载失败自动切源，iOS 打开链接前先探测可用源）。
+镜像可用性会变，失效时改两端 `UpdateChecker` 里的源列表即可。
+
+`version.json` 结构（`apkUrl`/`ipaUrl` 字符串保留给旧版 App 解析，新版优先读数组）：
 
 ```json
 {
-  "android": { "versionCode": 2, "versionName": "1.1.0", "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.1.0/app-debug.apk", "notes": "更新说明" },
-  "ios": { "version": "1.1.0", "build": 2, "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.1.0/Yige-unsigned.ipa", "notes": "更新说明" }
+  "android": { "versionCode": 4, "versionName": "1.2.1", "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "apkUrls": ["https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk"], "notes": "更新说明" },
+  "ios": { "version": "1.2.1", "build": 4, "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "ipaUrls": ["https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa"], "notes": "更新说明" }
 }
 ```
 
@@ -45,7 +51,7 @@ GongShangTong/
 2. push 到 `main`，等两端 CI 都绿（只改一端时只有对应 CI 触发），下载新 APK / IPA artifact。
 3. 在本仓库建 Release（tag 用 `v<versionName>`，如 `v1.1.0`），上传两个安装包：
    `gh release create v1.1.0 app-debug.apk Yige-unsigned.ipa --title "工商通 v1.1.0" --notes "..."`
-4. **最后**更新根目录 `version.json`（版本号、下载链接、notes）并 push 到 `main`。App 拉的是 main 分支的 raw 文件，push 后即生效（raw 有几分钟缓存）。先更新 version.json 会让用户点到旧版或失效链接。
+4. **最后**更新根目录 `version.json`（版本号、`apkUrl`/`ipaUrl` 及多源数组 `apkUrls`/`ipaUrls`、notes）并 push 到 `main`。先更新 version.json 会让用户点到旧版或失效链接。push 后清一下 jsDelivr 缓存让镜像源尽快生效：打开 `https://purge.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json`（或 curl 它）。
 5. 只发一端时，另一端字段保持不变。
 
 ## 构建
