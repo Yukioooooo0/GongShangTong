@@ -159,9 +159,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             do {
                 try await performLoad(force: true)
                 loadError = nil
-            } catch let retryError where retryError.isCancellationSignal {
-                return
-            } catch {
+            } catch let retryError {
+                if retryError.isCancellationSignal { return }
                 loadError = retryError.userFacingMessage
             }
         }
