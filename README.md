@@ -31,7 +31,7 @@ GongShangTong/
 
 GitHub 在国内常连不上，检查与下载都多源备用、逐个尝试（每源 6–8 秒超时）：
 `version.json` 依次试 jsDelivr 镜像（`cdn.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json`）、
-公共加速镜像（`gh.llkk.cc`、`gh-proxy.com` 前缀的 raw 链接）、GitHub raw 直连；
+公共加速镜像（`gh-proxy.com`、`ghproxy.imciel.com` 前缀的 raw 链接）、GitHub raw 直连；
 安装包下载依次试 `apkUrls`/`ipaUrls` 数组里的镜像链接，最后直连
 （安卓下载失败自动切源，iOS 打开链接前先探测可用源）。
 镜像可用性会变，失效时改两端 `UpdateChecker` 里的源列表即可。
@@ -40,8 +40,8 @@ GitHub 在国内常连不上，检查与下载都多源备用、逐个尝试（�
 
 ```json
 {
-  "android": { "versionCode": 4, "versionName": "1.2.1", "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "apkUrls": ["https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk"], "notes": "更新说明" },
-  "ios": { "version": "1.2.1", "build": 4, "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "ipaUrls": ["https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa"], "notes": "更新说明" }
+  "android": { "versionCode": 4, "versionName": "1.2.1", "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "apkUrls": ["https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk"], "notes": "更新说明" },
+  "ios": { "version": "1.2.1", "build": 4, "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "ipaUrls": ["https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa", "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa"], "notes": "更新说明" }
 }
 ```
 

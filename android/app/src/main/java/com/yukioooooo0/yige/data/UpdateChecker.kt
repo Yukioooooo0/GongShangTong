@@ -55,14 +55,13 @@ object UpdateChecker {
     /** version.json 多源（2026-12-21 实测可达），依次尝试。 */
     private val VERSION_URLS = listOf(
         "https://cdn.jsdelivr.net/gh/Yukioooooo0/GongShangTong@main/version.json",
-        "https://gh.llkk.cc/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
         "https://gh-proxy.com/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
+        "https://ghproxy.imciel.com/https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
         "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json",
     )
 
     /** 给 GitHub 直连链接加的加速镜像前缀（实测可达），生成下载备用源。 */
     private val MIRROR_PREFIXES = listOf(
-        "https://gh.llkk.cc/",
         "https://gh-proxy.com/",
     )
     private const val PREFS_NAME = "yige-update"
