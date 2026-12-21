@@ -413,7 +413,7 @@ class BleWaterConnection(context: Context) {
                 currentGatt.writeCharacteristic(characteristic)
             }
             if (!ok) {
-                event("写包失败 $label 第$packetIndex/$packetTotal包 GATT busy/拒绝")
+                event("写包失败 $label 第$packetIndex/${packetTotal}包 GATT busy/拒绝")
                 throw AppException(
                     "向洗浴设备发送数据失败，请靠近设备后重试"
                 )
@@ -422,7 +422,7 @@ class BleWaterConnection(context: Context) {
                 withTimeoutOrNull(WRITE_TIMEOUT_MS) { deferred.await() }
                     ?: run {
                         event(
-                            "写包超时 $label 第$packetIndex/$packetTotal包" +
+                            "写包超时 $label 第$packetIndex/${packetTotal}包" +
                                 "（有应答写 ${WRITE_TIMEOUT_MS}ms 无回调）"
                         )
                         throw AppException(

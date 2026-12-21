@@ -64,8 +64,11 @@ struct BluetoothBathCard: View {
         .padding(16)
         .yigeCard()
         .task { await bath.load() }
-        .alert(item: $activeAlert, onDismiss: presentNextAlert) { cardAlert in
+        .alert(item: $activeAlert) { cardAlert in
             alertContent(cardAlert)
+        }
+        .onChange(of: activeAlert?.id) { oldId, newId in
+            if oldId != nil, newId == nil { presentNextAlert() }
         }
         .onChange(of: bath.alert?.id) { _, _ in
             consumeBathAlert()
