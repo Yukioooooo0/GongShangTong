@@ -183,9 +183,14 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
             } else {
                 item {
                     LoginPromptCard(
-                        title = "尚未登录完美校园",
-                        message = "登录后这里会显示宿舍水电余额与热水状态。",
+                        title = if (state.sessionExpired) "登录已失效" else "尚未登录完美校园",
+                        message = if (state.sessionExpired) {
+                            "登录已失效，请重新登录后查看。"
+                        } else {
+                            "登录后这里会显示宿舍水电余额与热水状态。"
+                        },
                         onLogin = onLogin,
+                        buttonText = if (state.sessionExpired) "重新登录" else "登录完美校园",
                     )
                 }
             }

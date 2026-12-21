@@ -91,9 +91,14 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
             if (!loggedIn) {
                 item {
                     LoginPromptCard(
-                        title = "尚未登录完美校园",
-                        message = "登录后这里会显示电费、水费、饮用水与校园卡余额。",
+                        title = if (state.sessionExpired) "登录已失效" else "尚未登录完美校园",
+                        message = if (state.sessionExpired) {
+                            "登录已失效，请重新登录后查看。"
+                        } else {
+                            "登录后这里会显示电费、水费、饮用水与校园卡余额。"
+                        },
                         onLogin = onLogin,
+                        buttonText = if (state.sessionExpired) "重新登录" else "登录完美校园",
                     )
                 }
             } else {

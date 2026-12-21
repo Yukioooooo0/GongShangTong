@@ -172,7 +172,12 @@ fun InfoAlert(title: String, message: String, onDismiss: () -> Unit) {
 
 /** 未登录空状态卡：不强制登录，点按钮弹窗登录。 */
 @Composable
-fun LoginPromptCard(title: String, message: String, onLogin: () -> Unit) {
+fun LoginPromptCard(
+    title: String,
+    message: String,
+    onLogin: () -> Unit,
+    buttonText: String = "登录完美校园",
+) {
     val t = LocalTokens.current
     YigeCard {
         Column {
@@ -180,7 +185,7 @@ fun LoginPromptCard(title: String, message: String, onLogin: () -> Unit) {
             Spacer(Modifier.height(6.dp))
             Text(message, color = t.textSecondary, fontSize = 14.sp)
             Spacer(Modifier.height(14.dp))
-            PrimaryButton("登录完美校园", onClick = onLogin)
+            PrimaryButton(buttonText, onClick = onLogin)
         }
     }
 }

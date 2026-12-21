@@ -229,7 +229,17 @@ final class WanxiaoClient {
             "userName": account.mobile,
             "wanxiaoVersion": 1050837101,
         ])
-        guard let u = res["user"] as? [String: Any] else { return false }
+        guard let u = res["user"] as? [String: Any] else {
+            // token 也失效（如被其他设备顶掉）：抛登录失效，
+            // AppState 据此落到未登录状态等重新登录。
+            let code = Self.asString(res["code_"])
+            let message = Self.asString(res["message_"])
+            if code == "100600" || message.contains("登录失效")
+                || message.contains("请重新登录") {
+                throw WanxiaoError.server(code: code, message: message)
+            }
+            return false
+        }
         account.session = session ?? account.session
         account.key = key ?? account.key
         let newToken = Self.asString(u["token"])

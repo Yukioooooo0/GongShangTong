@@ -329,11 +329,25 @@ class WanxiaoClient(
         if (res.opt("result_") == false) throw serverError(res)
     }
 
-    /** 服务端错误：只透传中文 message_，英文原文不露。 */
+    /**
+     * 服务端错误：只透传中文 message_，英文原文不露。
+     * 登录失效（code 100600 或文案明说）单独抛 [WanxiaoAuthExpiredException]，
+     * 不把设备型号/(code:N) 等内部信息带到界面上。
+     */
     private fun serverError(res: JSONObject): AppException {
+        val code = asString(res.opt("code_"))
         val message = asString(res.opt("message_"))
+        if (code == "100600" || message.contains("登录失效") ||
+            message.contains("请重新登录")
+        ) {
+            return WanxiaoAuthExpiredException()
+        }
         return AppException(
-            if (message.containsChinese()) message else "请求失败，请稍后重试"
+            if (message.containsChinese()) {
+                message.substringBefore("，上次登录信息")
+            } else {
+                "请求失败，请稍后重试"
+            }
         )
     }
 

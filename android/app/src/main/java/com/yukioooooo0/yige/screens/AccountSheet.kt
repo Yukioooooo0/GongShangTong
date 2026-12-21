@@ -135,7 +135,20 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
                             Spacer(Modifier.height(2.dp))
                             Text(account.mobile, color = t.textSecondary, fontSize = 15.sp)
                         }
-                        StatusChip("已登录", t.primary)
+                        if (state.isLoggedIn) {
+                            StatusChip("已登录", t.primary)
+                        } else {
+                            StatusChip("未登录", t.amber)
+                        }
+                    }
+                    if (state.sessionExpired) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "登录已失效，请重新登录后查看水电与热水。",
+                            color = t.textSecondary, fontSize = 15.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        PrimaryButton("重新登录", onClick = onLogin)
                     }
                     Spacer(Modifier.height(12.dp))
                     DestructiveButton("退出登录") { showLogoutConfirm = true }

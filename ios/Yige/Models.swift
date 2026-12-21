@@ -127,10 +127,26 @@ enum WanxiaoError: LocalizedError {
     /// 请求被取消（视图消失/重复刷新互相取消），内部信号，不展示给用户。
     case cancelled
 
+    /// 登录失效（code 100600 通用失效码，或文案明说需重新登录）：
+    /// 被其他设备顶掉、token 过期都走这里，App 据此落到未登录状态。
+    var isAuthExpired: Bool {
+        if case .server(let code, let message) = self {
+            return code == "100600"
+                || message.contains("登录失效")
+                || message.contains("请重新登录")
+        }
+        return false
+    }
+
     var errorDescription: String? {
         switch self {
         case .server(_, let message):
-            return message.isEmpty ? "请求失败，请稍后重试" : message
+            // 失效文案服务端会带上次登录时间/设备型号/(code:N) 等内部信息，
+            // 一律换成简洁中文；其他服务端文案也截掉「上次登录信息」尾巴。
+            if isAuthExpired { return "登录已失效，请重新登录" }
+            let cleaned = message
+                .components(separatedBy: "，上次登录信息").first ?? message
+            return cleaned.isEmpty ? "请求失败，请稍后重试" : cleaned
         case .transport(let s): return s
         case .malformed: return "服务器返回异常，请稍后重试"
         case .cancelled: return "请求已取消"

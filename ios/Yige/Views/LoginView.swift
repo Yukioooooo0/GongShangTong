@@ -108,6 +108,12 @@ struct LoginView: View {
         }
         .padding(.horizontal, 24)
         .background(Tokens.background)
+        .onAppear {
+            // 重新登录时预填上次手机号，少输一遍。
+            if mobile.isEmpty, let saved = state.account?.mobile {
+                mobile = saved
+            }
+        }
         .toolbar {
         }
         .alert("验证码已发送", isPresented: $showSentAlert) {
@@ -130,7 +136,9 @@ struct LoginView: View {
         do {
             let c = WanxiaoClient()
             try await c.changeKey()
-            try await c.sendSMSCode(mobile: mobile, deviceId: deviceId)
+            try await c.sendSMSCode(
+                mobile: mobile,
+                deviceId: state.account?.deviceId ?? deviceId)
             client = c
             codeSent = true
             showSentAlert = true
@@ -153,11 +161,14 @@ struct LoginView: View {
         defer { busy = false }
         do {
             let account = try await client.smsLogin(
-                mobile: mobile, deviceId: deviceId, code: code)
+                mobile: mobile,
+                deviceId: state.account?.deviceId ?? deviceId, code: code)
             // 登录成功立即整体落盘（验证码一次性、每日配额有限，P6）。
             KeychainStore.save(account)
             state.account = account
+            state.errorMessage = nil
             await state.refresh()
+            await state.loadHotWater()
         } catch {
             errorText = error.userFacingMessage
         }

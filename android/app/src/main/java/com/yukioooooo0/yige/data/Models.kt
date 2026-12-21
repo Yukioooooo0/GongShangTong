@@ -253,7 +253,14 @@ data class EliminateDetail(
 
 // ---- 错误（全 App 统一中文出口，英文/内部标记绝不上屏）----
 
-class AppException(message: String) : Exception(message)
+open class AppException(message: String) : Exception(message)
+
+/**
+ * 完美校园登录失效（code 100600 通用失效码：被其他设备顶掉/token 过期）。
+ * 文案固定简洁中文，服务端带的设备型号/(code:N) 等内部信息不上屏；
+ * AppState 据此落到未登录状态（清会话、保留账号信息等重新登录）。
+ */
+class WanxiaoAuthExpiredException : AppException("登录已失效，请重新登录")
 
 private fun String.containsChinese(): Boolean =
     any { it.code in 0x4E00..0x9FFF }
@@ -265,7 +272,10 @@ private fun String.containsChinese(): Boolean =
 fun Throwable.userFacingMessage(): String? {
     if (this is kotlinx.coroutines.CancellationException) return null
     val msg = message
-    if (msg != null && msg.containsChinese()) return msg
+    if (msg != null && msg.containsChinese()) {
+        // 截掉服务端文案尾巴里的上次登录时间/设备型号等内部信息。
+        return msg.substringBefore("，上次登录信息")
+    }
     return when (this) {
         is java.net.SocketTimeoutException -> "网络连接超时，请稍后重试"
         is java.net.UnknownHostException -> "连不上服务器，请检查网络后重试"

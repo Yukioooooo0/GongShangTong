@@ -52,7 +52,8 @@ fun LoginSheet(state: AppState, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var mobile by remember { mutableStateOf("") }
+    // 重新登录时预填上次手机号，少输一遍。
+    var mobile by remember { mutableStateOf(state.account?.mobile ?: "") }
     var code by remember { mutableStateOf("") }
     var codeSent by remember { mutableStateOf(false) }
     var showSentAlert by remember { mutableStateOf(false) }

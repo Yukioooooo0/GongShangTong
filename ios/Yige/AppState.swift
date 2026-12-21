@@ -58,7 +58,39 @@ final class AppState: ObservableObject {
             savedTermcode.filter { $0.isASCII && $0.isNumber }.prefix(6))
     }
 
-    var isLoggedIn: Bool { account != nil }
+    /// 已登录 = 有账号且会话还在。登录失效时清掉会话但保留账号信息
+    /// （姓名/手机号方便重新登录），此时 isLoggedIn 为 false：
+    /// 热水卡/首页热水行隐藏，账号页徽标显示「未登录」。
+    var isLoggedIn: Bool {
+        guard let account else { return false }
+        return !account.session.isEmpty
+    }
+
+    /// 曾登录但会话已失效（账号信息还在，等重新登录）。
+    var sessionExpired: Bool { account != nil && !isLoggedIn }
+
+    /// 落到未登录状态：清失效会话/密钥/token 与已加载数据，
+    /// 保留账号信息（姓名/手机号/deviceId）方便重新登录。
+    func markSessionExpired() {
+        guard var acc = account else { return }
+        acc.session = ""
+        acc.key = ""
+        acc.token = ""
+        account = acc
+        KeychainStore.save(acc)
+        balance = nil
+        elec = nil
+        drinkingWater = nil
+        hotWaterPollTask?.cancel()
+        hotWaterPollTask = nil
+        hotWaterInfo = nil
+        hotWaterSession = nil
+        hotWaterError = nil
+        hotWaterNotice = nil
+        waterContext = nil
+        UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
+        errorMessage = "登录已失效，请重新登录"
+    }
 
     func logout() {
         KeychainStore.clear()
@@ -97,7 +129,7 @@ final class AppState: ObservableObject {
 
     /// 加载热水余额/限额；若有未结束的开阀会话（App 被杀后重进），恢复轮询。
     func loadHotWater() async {
-        guard account != nil, !isLoadingHotWater else { return }
+        guard isLoggedIn, !isLoadingHotWater else { return }
         isLoadingHotWater = true
         defer { isLoadingHotWater = false }
         do {
@@ -228,7 +260,7 @@ final class AppState: ObservableObject {
     }
 
     private func performRefresh() async {
-        guard var acc = account, !isRefreshing else { return }
+        guard var acc = account, isLoggedIn, !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
         do {
@@ -239,7 +271,17 @@ final class AppState: ObservableObject {
         } catch {
             // 静默重登后重试
             let client = WanxiaoClient()
-            if (try? await client.relogin(account: &acc)) == true {
+            var reloginExpired = false
+            var relogged = false
+            do {
+                relogged = try await client.relogin(account: &acc)
+            } catch let reloginError as WanxiaoError
+                where reloginError.isAuthExpired {
+                reloginExpired = true
+            } catch {
+                // 其他重登失败保留原错误展示。
+            }
+            if relogged {
                 account = acc
                 KeychainStore.save(acc)
                 do {
@@ -249,13 +291,25 @@ final class AppState: ObservableObject {
                 } catch let retryError where retryError.isCancellationSignal {
                     return
                 } catch {
-                    errorMessage = error.userFacingMessage
+                    if let wanxiao = retryError as? WanxiaoError,
+                       wanxiao.isAuthExpired {
+                        markSessionExpired()
+                    } else {
+                        errorMessage = retryError.userFacingMessage
+                    }
                     return
                 }
             }
             // 重登过程被取消时也不把原错误弹成横幅。
             if Task.isCancelled { return }
-            errorMessage = error.userFacingMessage
+            // 静默重登救不回来的登录失效：落到未登录状态等重新登录，
+            // 不再顶着「已登录」显示热水卡和失效横幅。
+            if reloginExpired
+                || (error as? WanxiaoError)?.isAuthExpired == true {
+                markSessionExpired()
+            } else {
+                errorMessage = error.userFacingMessage
+            }
         }
     }
 

@@ -41,7 +41,7 @@ struct LoginPromptCard: View {
             HStack(spacing: 8) {
                 Image(systemName: "person.crop.circle.badge.questionmark")
                     .foregroundStyle(Tokens.primary)
-                Text("尚未登录完美校园")
+                Text(state.sessionExpired ? "登录已失效" : "尚未登录完美校园")
                     .font(.headline)
                     .foregroundStyle(Tokens.textPrimary)
             }
@@ -209,7 +209,27 @@ struct AccountView: View {
                             .foregroundStyle(Tokens.textSecondary)
                     }
                     Spacer()
-                    StatusPill(text: "已登录", color: Tokens.primary)
+                    if state.isLoggedIn {
+                        StatusPill(text: "已登录", color: Tokens.primary)
+                    } else {
+                        StatusPill(text: "未登录", color: Tokens.amber)
+                    }
+                }
+                if state.sessionExpired {
+                    Text("登录已失效，请重新登录后查看水电与热水。")
+                        .font(.subheadline)
+                        .foregroundStyle(Tokens.textSecondary)
+                    Button {
+                        showLogin = true
+                    } label: {
+                        Text("重新登录")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Tokens.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Tokens.primary,
+                                        in: RoundedRectangle(cornerRadius: 14))
+                    }
                 }
                 Button(role: .destructive) {
                     showLogoutConfirm = true

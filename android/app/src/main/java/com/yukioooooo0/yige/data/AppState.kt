@@ -72,7 +72,33 @@ class AppState(private val appContext: Context) {
     private var refreshJob: Job? = null
     private var leaveRefreshJob: Job? = null
 
-    val isLoggedIn: Boolean get() = account != null
+    /**
+     * 已登录 = 有账号且会话还在。登录失效时清掉会话但保留账号信息
+     * （姓名/手机号方便重新登录），此时 isLoggedIn 为 false：
+     * 热水卡/首页热水行隐藏，账号页徽标显示「未登录」。
+     */
+    val isLoggedIn: Boolean get() = account?.session?.isNotEmpty() == true
+
+    /** 曾登录但会话已失效（账号信息还在，等重新登录）。 */
+    val sessionExpired: Boolean get() = account != null && !isLoggedIn
+
+    /**
+     * 落到未登录状态：清失效会话/密钥/token 与已加载数据，
+     * 保留账号信息（姓名/手机号/deviceId）方便重新登录。
+     */
+    fun markSessionExpired() {
+        val acc = account ?: return
+        val cleared = acc.copy(session = "", key = "", token = "")
+        account = cleared
+        SecureStore.saveAccount(cleared)
+        balance = null; elec = null; drinkingWater = null
+        hotWaterPollJob?.cancel(); hotWaterPollJob = null
+        hotWaterInfo = null; hotWaterSession = null
+        hotWaterError = null; hotWaterNotice = null
+        waterContext = null
+        prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
+        errorMessage = "登录已失效，请重新登录"
+    }
 
     private val prefs get() =
         appContext.getSharedPreferences("yige-state", Context.MODE_PRIVATE)
@@ -80,6 +106,7 @@ class AppState(private val appContext: Context) {
     fun onLoggedIn(acc: Account) {
         account = acc
         SecureStore.saveAccount(acc)
+        errorMessage = null
         refresh()
         loadHotWater()
     }
@@ -120,7 +147,7 @@ class AppState(private val appContext: Context) {
     private fun hotWaterClient() = WanxiaoClient(account?.session, account?.key)
 
     fun loadHotWater() {
-        if (account == null || isLoadingHotWater) return
+        if (!isLoggedIn || isLoadingHotWater) return
         scope.launch {
             isLoadingHotWater = true
             try {
@@ -238,14 +265,19 @@ class AppState(private val appContext: Context) {
 
     private suspend fun performRefresh() {
         val acc = account ?: return
+        if (!isLoggedIn) return
         if (isRefreshing) return
         isRefreshing = true
         try {
             loadAll(acc)
         } catch (e: Exception) {
             if (e.userFacingMessage() == null) return
+            var reloginExpired = false
             val relogged = try {
                 WanxiaoClient(null, null).relogin(acc)
+            } catch (re: WanxiaoAuthExpiredException) {
+                reloginExpired = true
+                null
             } catch (re: Exception) {
                 null
             }
@@ -257,11 +289,21 @@ class AppState(private val appContext: Context) {
                     errorMessage = null
                     return
                 } catch (retry: Exception) {
-                    errorMessage = retry.userFacingMessage()
+                    if (retry is WanxiaoAuthExpiredException) {
+                        markSessionExpired()
+                    } else {
+                        errorMessage = retry.userFacingMessage()
+                    }
                     return
                 }
             }
-            errorMessage = e.userFacingMessage()
+            // 静默重登救不回来的登录失效：落到未登录状态等重新登录，
+            // 不再顶着「已登录」显示热水卡和失效横幅。
+            if (e is WanxiaoAuthExpiredException || reloginExpired) {
+                markSessionExpired()
+            } else {
+                errorMessage = e.userFacingMessage()
+            }
         } finally {
             isRefreshing = false
         }
