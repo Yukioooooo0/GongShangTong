@@ -119,6 +119,50 @@ struct HotWaterStatus {
     var isRunning: Bool { endType == "0" && termStatus == "1" }
 }
 
+// MARK: - 智慧用水 · 蓝牙洗浴（蓝牙水控）
+
+/// 蓝牙洗浴单次限额：金额单位分、时长单位分钟。
+/// 与在线热水不同，蓝牙限额只保存在手机本地（见 BluetoothBathManager），
+/// 默认值来自平台 getWaterParam。
+struct BathLimit: Equatable {
+    var maxFareFen: Int
+    var maxTimeMinutes: Int
+    var isSet: Bool { maxFareFen > 0 && maxTimeMinutes > 0 }
+    var fareYuanText: String { String(format: "¥%.2f", Double(maxFareFen) / 100) }
+    var summaryText: String { "单次限额 \(fareYuanText) · 单次时长 \(maxTimeMinutes) 分钟" }
+}
+
+/// 平台已绑定的蓝牙水控终端（GetWaterTermList 的 rec 一行）。
+struct BathDevice: Identifiable, Equatable {
+    var id: String          // 平台记录 ID（EditWaterTerm 删除/改名用）
+    var termName: String    // TERMNAME：设备显示的 6 位终端码，蓝牙广播名 BT<termName>
+    var poscode: String     // POSCODE：终端编号（原样保留，连接后以 GetKey 应答为准）
+    var memo: String        // MEMO：备注名，可为空
+
+    var displayName: String {
+        memo.isEmpty ? "终端码 \(termName)" : memo
+    }
+}
+
+/// 蓝牙洗浴错误：关联值都是已写好的中文文案，可直接展示；
+/// cancelled 是内部信号（用户取消连接/退出登录清理），不展示。
+enum BathError: LocalizedError {
+    case message(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): return text
+        case .cancelled: return "请求已取消"
+        }
+    }
+
+    var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+}
+
 enum WanxiaoError: LocalizedError {
     case server(code: String, message: String)
     /// 关联值是已映射好的中文文案（见 Error.networkFailureMessage），不含英文原文。
@@ -175,6 +219,9 @@ extension Error {
             return true
         }
         if let leave = self as? LeaveError, leave.isCancelled {
+            return true
+        }
+        if let bath = self as? BathError, bath.isCancelled {
             return true
         }
         return false

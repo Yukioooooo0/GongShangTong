@@ -33,6 +33,9 @@ final class AppState: ObservableObject {
     }
     private var waterContext: WanxiaoClient.WaterH5Context?
     private var hotWaterPollTask: Task<Void, Never>?
+
+    // 智慧用水 · 蓝牙洗浴（状态机自带 BLE，依赖由这里注入）
+    let bluetoothBath = BluetoothBathManager()
     private static let hotWaterSessionKey = "hot-water-session"
     private static let hotWaterTermcodeKey = "hot-water-termcode"
 
@@ -56,6 +59,17 @@ final class AppState: ObservableObject {
             forKey: Self.hotWaterTermcodeKey) ?? ""
         hotWaterTermcode = String(
             savedTermcode.filter { $0.isASCII && $0.isNumber }.prefix(6))
+        bluetoothBath.dependenciesProvider = { [weak self] force in
+            guard let self, let account = self.account, self.isLoggedIn else {
+                throw BathError.message("请先登录完美校园")
+            }
+            let ctx = try await self.ensureWaterContext(force: force)
+            return BathDependencies(
+                account: account,
+                client: WanxiaoClient(session: account.session,
+                                      key: account.key),
+                ctx: ctx)
+        }
     }
 
     /// 已登录 = 有账号且会话还在。登录失效时清掉会话但保留账号信息
@@ -88,6 +102,7 @@ final class AppState: ObservableObject {
         hotWaterError = nil
         hotWaterNotice = nil
         waterContext = nil
+        bluetoothBath.resetForLogout()
         UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
         errorMessage = "登录已失效，请重新登录"
     }
@@ -105,7 +120,15 @@ final class AppState: ObservableObject {
         hotWaterError = nil
         hotWaterNotice = nil
         waterContext = nil
+        bluetoothBath.resetForLogout()
         UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
+    }
+
+    /// 加载蓝牙洗浴默认限额与已绑定设备（生活页出现/下拉刷新时调用，
+    /// 连接中或使用中时状态机内部会跳过，不打断用水）。
+    func loadBluetoothBath() async {
+        guard isLoggedIn else { return }
+        await bluetoothBath.load()
     }
 
     // MARK: - 热水开阀

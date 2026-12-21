@@ -59,6 +59,7 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
         onRefresh = {
             state.refresh()
             state.loadHotWater()
+            state.bleBath.load(force = true)
         },
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
     ) {
@@ -130,6 +131,8 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
                     item { DrinkingCard(water) }
                 }
                 item { HotWaterCard(state, collapsible = false) }
+                // 洗浴（蓝牙水控）单独一张卡，紧跟热水卡之后；未登录时整卡不显示。
+                item { BleBathCard(state) }
                 balance?.let { balance ->
                     item {
                         YigeCard {

@@ -60,7 +60,7 @@ final class WanxiaoClient {
 
     // MARK: - HTTP
 
-    private func request(_ urlString: String, method: String = "GET",
+    func request(_ urlString: String, method: String = "GET",
                          headers: [String: String] = [:],
                          body: Data? = nil) async throws -> (data: Data, finalURL: URL) {
         guard let url = URL(string: urlString) else {
@@ -84,7 +84,7 @@ final class WanxiaoClient {
         }
     }
 
-    private func formBody(_ fields: [(String, String)]) -> Data {
+    func formBody(_ fields: [(String, String)]) -> Data {
         let encoded = fields.map { k, v in
             "\(k)=\(v.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? v)"
         }.joined(separator: "&")
@@ -465,13 +465,18 @@ final class WanxiaoClient {
     // MARK: - 智慧用水 H5（饮用水记录 + 热水开阀共用通道）
 
     /// entrance 换到的 H5 票据：outid/source/uuid，JSESSIONID 在共享 Cookie 存储里。
+    /// customerCode/customerId 是蓝牙洗浴 GetKey 等命令要的标识：
+    /// entrance 跳转 query 里有就原样带出，没有时由蓝牙层用账号信息兜底
+    /// （customer_code 用学校 customId，customerid 用 outid 学号）。
     struct WaterH5Context {
         var outid: String
         var source: String
         var uuid: String
+        var customerCode: String = ""
+        var customerId: String = ""
     }
 
-    private static let waterH5Headers = [
+    static let waterH5Headers = [
         "User-Agent": uaH5,
         "systemtype": "Android",
         "uainfo": "wanxiao",
@@ -499,7 +504,13 @@ final class WanxiaoClient {
         guard !outid.isEmpty else {
             throw WanxiaoError.malformed("智慧用水 entrance 无 outid（session 可能已失效）")
         }
-        return WaterH5Context(outid: outid, source: source, uuid: uu)
+        var customerCode = q("customerCode")
+        if customerCode.isEmpty { customerCode = q("customer_code") }
+        var customerId = q("customerid")
+        if customerId.isEmpty { customerId = q("customerId") }
+        return WaterH5Context(outid: outid, source: source, uuid: uu,
+                              customerCode: customerCode,
+                              customerId: customerId)
     }
 
     /// WXInvokFront 公共调用：encrypt 头 = AES-ECB("uuid-13位毫秒")。

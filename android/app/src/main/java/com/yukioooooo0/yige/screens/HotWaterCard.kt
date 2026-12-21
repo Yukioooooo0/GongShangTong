@@ -529,7 +529,7 @@ private fun IdleView(
  * 输满 6 位自动清焦点并隐藏软键盘。
  */
 @Composable
-private fun TermcodeBoxes(
+internal fun TermcodeBoxes(
     code: String,
     enabled: Boolean,
     onCodeChange: (String) -> Unit,
@@ -655,7 +655,7 @@ private val ColorWhite = androidx.compose.ui.graphics.Color.White
 
 /** 每秒刷新的已用秒数（使用中计时）。 */
 @Composable
-private fun rememberElapsedSeconds(startedAtMillis: Long): Long {
+internal fun rememberElapsedSeconds(startedAtMillis: Long): Long {
     var now by remember(startedAtMillis) { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(startedAtMillis) {
         while (true) {
@@ -666,7 +666,7 @@ private fun rememberElapsedSeconds(startedAtMillis: Long): Long {
     return ((now - startedAtMillis) / 1000).coerceAtLeast(0)
 }
 
-private fun elapsedText(seconds: Long): String =
+internal fun elapsedText(seconds: Long): String =
     "%02d:%02d".format(seconds / 60, seconds % 60)
 
 private fun startTimeText(session: HotWaterSession): String {
@@ -677,7 +677,7 @@ private fun startTimeText(session: HotWaterSession): String {
 }
 
 /** 金额输入过滤：数字 + 只保留第一个小数点，最多 8 位（普通键盘）。 */
-private fun decimalOnly(input: String): String {
+internal fun decimalOnly(input: String): String {
     val filtered = input.filter { it in '0'..'9' || it == '.' }
     val parts = filtered.split(".")
     val joined = if (parts.size > 2) {

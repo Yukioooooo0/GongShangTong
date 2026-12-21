@@ -33,6 +33,7 @@ struct LifeView: View {
                         drinkingCard(water)
                     }
                     HotWaterCard()
+                    BluetoothBathCard(bath: state.bluetoothBath)
                     if let balance = state.balance {
                         cardBalanceCard(balance)
                     }
@@ -52,6 +53,7 @@ struct LifeView: View {
             .refreshable {
                 await state.refresh()
                 await state.loadHotWater()
+                await state.loadBluetoothBath()
             }
         }
     }

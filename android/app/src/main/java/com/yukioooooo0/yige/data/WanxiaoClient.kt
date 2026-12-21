@@ -554,8 +554,20 @@ class WanxiaoClient(
 
     // ---- 智慧用水 H5（饮用水记录 + 热水开阀共用通道）----
 
-    /** entrance 换到的 H5 票据：outid/source/uuid，JSESSIONID 在共享 Cookie 里。 */
-    data class WaterH5Context(val outid: String, val source: String, val uuid: String)
+    /**
+     * entrance 换到的 H5 票据：outid/source/uuid，JSESSIONID 在共享 Cookie 里。
+     * customerCode/customerId/withhold/paycode 是蓝牙洗浴要用的 entrance
+     * 回跳参数（有则捕获，没有为空串，调用方再用账号信息兜底）。
+     */
+    data class WaterH5Context(
+        val outid: String,
+        val source: String,
+        val uuid: String,
+        val customerCode: String = "",
+        val customerId: String = "",
+        val bluetoothWithhold: String = "",
+        val bluetoothPaycode: String = "",
+    )
 
     suspend fun waterContext(account: Account): WaterH5Context {
         val entrance = "$WATER_BASE/api/use-water/entrance" +
@@ -571,11 +583,25 @@ class WanxiaoClient(
             }.toMap()
         val outid = query["outid"] ?: ""
         val source = (query["source"] ?: "").ifEmpty { "wx" }
+        // 蓝牙洗浴的 customer_code / customerid 优先取 entrance 回跳参数，
+        // 键名大小写不一，逐个兜底（取不到时由洗浴控制器用账号信息兜底）。
+        val customerCode = listOf("customerCode", "customer_code", "customercode")
+            .firstNotNullOfOrNull { query[it]?.takeIf { v -> v.isNotEmpty() } } ?: ""
+        val customerId = listOf("customerid", "customerId", "customer_id")
+            .firstNotNullOfOrNull { query[it]?.takeIf { v -> v.isNotEmpty() } } ?: ""
         var uu = query["uuid"] ?: ""
-        if (uu.isEmpty()) uu = query["customerCode"] ?: ""
+        if (uu.isEmpty()) uu = customerCode
         if (uu.isEmpty()) uu = UUID.randomUUID().toString().lowercase()
         if (outid.isEmpty()) throw malformed()
-        return WaterH5Context(outid, source, uu)
+        return WaterH5Context(
+            outid = outid,
+            source = source,
+            uuid = uu,
+            customerCode = customerCode,
+            customerId = customerId,
+            bluetoothWithhold = query["bluetooth_withhold"] ?: "",
+            bluetoothPaycode = query["bluetooth_paycode"] ?: "",
+        )
     }
 
     /** WXInvokFront 公共调用：encrypt 头 = AES-ECB("uuid-13位毫秒")。 */
@@ -889,6 +915,220 @@ class WanxiaoClient(
             }
         }
         throw AppException("关阀失败，请稍后再试")
+    }
+
+    // ---- 蓝牙洗浴（蓝牙水控，接口文档见仓库外《蓝牙洗浴接口文档》）----
+    // 业务命令走 WXInvokFront（同热水通道）；帧编解码走 blueInvokFront：
+    // 表单 method+param、无 encrypt/timestamp/uuid 头，响应直接是 JSON。
+
+    /** blueInvokFront 公共调用：param.cmd 与 method 相同，响应不包 body。 */
+    suspend fun blueInvoke(method: String, extra: JSONObject): JSONObject {
+        val param = JSONObject().put("cmd", method)
+        extra.keys().forEach { param.put(it, extra.opt(it)) }
+        val (data, _) = request(
+            "$WATER_BASE/api/use/water/h5/blueInvokFront",
+            method = "POST",
+            headers = WATER_H5_HEADERS + mapOf(
+                "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin" to "https://xqh5.17wanxiao.com",
+                "Referer" to "https://xqh5.17wanxiao.com/",
+            ),
+            body = formBody(
+                listOf(
+                    "method" to method,
+                    "param" to String(compactJSON(param), Charsets.UTF_8),
+                )
+            ),
+            contentType = "application/x-www-form-urlencoded;charset=UTF-8",
+        )
+        val jj = parseJSON(data) as? JSONObject ?: throw malformed()
+        // 文档说响应直接是结果对象；个别部署可能仍包一层 body，两种都接。
+        if (jj.has("result") || jj.has("type") || jj.has("R1")) return jj
+        return asDict(jj.opt("body")) ?: jj
+    }
+
+    /** 取云端出帧（result 字段的 16 进制帧）；拿不到帧按服务器错误抛中文。 */
+    suspend fun blueFrame(method: String, extra: JSONObject): String {
+        val res = blueInvoke(method, extra)
+        val frame = asString(res.opt("result")).trim()
+        if (frame.isEmpty()) throw AppException("服务器出现错误，请稍后重试")
+        return frame
+    }
+
+    /**
+     * 解析终端通知整帧。R1/R2 原样带回（类型不限于字符串）；
+     * R2 未知时（GetKey 应答解析前）不带该键。
+     */
+    suspend fun blueNotiResult(dataHex: String, r1: Any?, r2: Any?): JSONObject {
+        val extra = JSONObject().put("data", dataHex)
+        if (r1 != null) extra.put("R1", r1)
+        if (r2 != null && asString(r2).isNotEmpty()) extra.put("R2", r2)
+        return blueInvoke("GetNotiResult", extra)
+    }
+
+    /** retcode 判定：100 成功；失败只透传中文 retmsg/message。 */
+    private fun throwIfBathFailed(res: JSONObject, fallback: String) {
+        val retcode = asString(res.opt("retcode"))
+        if (retcode.isEmpty() || retcode == "100") return
+        val message = asString(res.opt("retmsg"))
+            .ifEmpty { asString(res.opt("message")) }
+        throw AppException(if (message.containsChinese()) message else fallback)
+    }
+
+    /**
+     * 平台默认蓝牙限额（getWaterParam）+ 代扣标记（若响应带）。
+     * 返回限额（金额分/时长分钟）与 (withhold, paycode)。
+     */
+    suspend fun bathDefaultLimit(
+        ctx: WaterH5Context,
+    ): Triple<HotWaterLimit, String, String> {
+        val res = waterInvoke(ctx, "getWaterParam", JSONObject())
+        throwIfBathFailed(res, "获取洗浴限额失败，请稍后重试")
+        val limit = HotWaterLimit(
+            maxFareFen = asDouble(res.opt("water_maxopfare")).toInt(),
+            maxTimeMinutes = asDouble(res.opt("water_maxtime")).toInt(),
+        )
+        return Triple(
+            limit,
+            asString(res.opt("bluetooth_withhold")),
+            asString(res.opt("bluetooth_paycode")),
+        )
+    }
+
+    /** 已绑定蓝牙水控终端列表（GetWaterTermList）。 */
+    suspend fun bathDeviceList(
+        ctx: WaterH5Context,
+        customerid: String,
+    ): List<BleBathDevice> {
+        val res = waterInvoke(
+            ctx, "GetWaterTermList",
+            JSONObject()
+                .put("customerid", customerid)
+                .put("timestamp", System.currentTimeMillis()),
+        )
+        throwIfBathFailed(res, "获取洗浴设备失败，请稍后重试")
+        val rec = res.optJSONArray("rec")
+            ?: res.optJSONObject("data")?.optJSONArray("rec")
+        return rec.mapObjects { item ->
+            fun pick(vararg names: String): String =
+                names.firstNotNullOfOrNull {
+                    asString(item.opt(it)).takeIf { v -> v.isNotEmpty() }
+                } ?: ""
+            val rawTermName = pick("TERMNAME", "termname", "termName")
+            BleBathDevice(
+                // 终端码是 6 位数字，服务端若按数字返回会丢前导 0，补齐。
+                termName = if (rawTermName.all { it.isDigit() } &&
+                    rawTermName.length in 1..5
+                ) {
+                    rawTermName.padStart(6, '0')
+                } else {
+                    rawTermName
+                },
+                poscode = pick("POSCODE", "poscode"),
+                memo = pick("MEMO", "memo"),
+                id = pick("ID", "id"),
+            )
+        }
+    }
+
+    /**
+     * 绑定 / 改备注 / 删除终端（EditWaterTerm，optype 0/1/2）。
+     * 返回 (retcode, retmsg)：100 成功，200 已存在，由调用方判读。
+     */
+    suspend fun editBathDevice(
+        ctx: WaterH5Context,
+        optype: Int,
+        poscodeDecimal: Long,
+        customerid: String,
+        memo: String,
+        id: String,
+    ): Pair<Int, String> {
+        val extra = JSONObject()
+            .put("optype", optype)
+            .put("poscode", poscodeDecimal)
+            .put("customerid", customerid)
+            .put("outid", ctx.outid)
+            .put("memo", memo)
+            .put("timestamp", System.currentTimeMillis())
+        val idNumber = id.toLongOrNull()
+        if (idNumber != null) extra.put("id", idNumber) else extra.put("id", id)
+        val res = waterInvoke(ctx, "EditWaterTerm", extra)
+        return asDouble(res.opt("retcode")).toInt() to
+            asString(res.opt("retmsg")).ifEmpty { asString(res.opt("message")) }
+    }
+
+    /**
+     * 蓝牙开阀下单（WaterPayRequest）：返回给终端的 totermdata 与卡余额（分）。
+     * poscode/randomnum 是 16 进制字符串转成的十进制整数（调用方换算）。
+     */
+    suspend fun bathPayRequest(
+        ctx: WaterH5Context,
+        customerid: String,
+        poscodeDecimal: Long,
+        poscodeRaw: String,
+        randomnumDecimal: Long,
+    ): BleBathOrder {
+        val now = System.currentTimeMillis()
+        val stamp = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date(now))
+        val outTradeNo = stamp + "%03d".format(now % 1000) + poscodeRaw +
+            "%06d".format(Random.nextInt(1_000_000))
+        val res = waterInvoke(
+            ctx, "WaterPayRequest",
+            JSONObject()
+                .put("order_mode", "bluetoothwater")
+                .put("customerid", customerid)
+                .put("acccode", 216)
+                .put("scene_info", "蓝牙水控ant_mini")
+                .put("out_trade_no", outTradeNo)
+                .put("opdt", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                    .format(Date(now)))
+                .put("poscode", poscodeDecimal)
+                .put("randomnum", randomnumDecimal),
+        )
+        throwIfBathFailed(res, "下单失败，请重试")
+        val totermdata = asString(res.opt("totermdata"))
+        if (totermdata.isEmpty()) throw malformed()
+        return BleBathOrder(
+            totermdata = totermdata,
+            oddfareFen = asDouble(res.opt("oddfare")).toInt(),
+        )
+    }
+
+    /** 上传终端消费记录（WaterPayCommit）；retcode 100/300 视为成功。 */
+    suspend fun bathPayCommit(ctx: WaterH5Context, record: String): Boolean {
+        val res = waterInvoke(
+            ctx, "WaterPayCommit",
+            JSONObject().put("bluetooth_data", record),
+        )
+        val retcode = asString(res.opt("retcode"))
+        return retcode == "100" || retcode == "300"
+    }
+
+    /** 上报用水异常（uploadAlertMsg），失败由调用方决定是否忽略。 */
+    suspend fun uploadBathAlert(
+        ctx: WaterH5Context,
+        poscodeDecimal: Long,
+        customerid: String,
+        typeid: Int,
+        opdt: String,
+        alertmsg: String,
+    ) {
+        waterInvoke(
+            ctx, "uploadAlertMsg",
+            JSONObject()
+                .put("poscode", poscodeDecimal)
+                .put("customerid", customerid)
+                .put("typeid", typeid)
+                .put(
+                    "opdt",
+                    opdt.ifEmpty {
+                        SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                            .format(Date())
+                    },
+                )
+                .put("title", "蓝牙水控上传异常")
+                .put("alertmsg", alertmsg),
+        )
     }
 
     // ---- JSON / 字段工具 ----

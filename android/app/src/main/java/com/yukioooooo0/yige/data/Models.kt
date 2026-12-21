@@ -144,6 +144,26 @@ data class HotWaterSession(
     }
 }
 
+// ---- 智慧用水 · 蓝牙洗浴（蓝牙水控）----
+
+/**
+ * 已绑定蓝牙水控终端（GetWaterTermList 的 rec 项）。
+ * termName 是设备显示的 6 位终端码（BLE 广播名 BT<码>）；poscode/id 原样保留字符串，
+ * 需要十进制整数时由调用方换算（绑定时 poscode 是 16 进制字符串）。
+ * 蓝牙限额复用 [HotWaterLimit]（同为金额分/时长分钟），但存在手机本地。
+ */
+data class BleBathDevice(
+    val termName: String,
+    val poscode: String,
+    val memo: String,
+    val id: String,
+) {
+    val displayName: String get() = memo.ifEmpty { "洗浴设备 $termName" }
+}
+
+/** 蓝牙开阀下单结果（WaterPayRequest）：totermdata 写终端，oddfareFen 卡余额（分）。 */
+data class BleBathOrder(val totermdata: String, val oddfareFen: Int)
+
 data class HotWaterStatus(
     val opresult: String,
     val opmsg: String,

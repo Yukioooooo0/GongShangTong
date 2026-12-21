@@ -55,6 +55,14 @@ class AppState(private val appContext: Context) {
     private var waterContext: WanxiaoClient.WaterH5Context? = null
     private var hotWaterPollJob: Job? = null
 
+    /** 蓝牙洗浴状态机（只在生活页展示，首页不加）；复用热水同一 H5 通道。 */
+    val bleBath = BleBathController(
+        context = appContext,
+        accountProvider = { account },
+        contextProvider = { force -> ensureWaterContext(force) },
+        clientProvider = { hotWaterClient() },
+    )
+
     // 请假
     var hasLeaveCredential by mutableStateOf(SecureStore.loadLeaveCredential() != null)
         private set
@@ -96,6 +104,7 @@ class AppState(private val appContext: Context) {
         hotWaterInfo = null; hotWaterSession = null
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
+        bleBath.reset()
         prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
         errorMessage = "登录已失效，请重新登录"
     }
@@ -104,6 +113,7 @@ class AppState(private val appContext: Context) {
         appContext.getSharedPreferences("yige-state", Context.MODE_PRIVATE)
 
     fun onLoggedIn(acc: Account) {
+        bleBath.reset()
         account = acc
         SecureStore.saveAccount(acc)
         errorMessage = null
@@ -119,6 +129,7 @@ class AppState(private val appContext: Context) {
         hotWaterInfo = null; hotWaterSession = null
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
+        bleBath.reset()
         prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
     }
 

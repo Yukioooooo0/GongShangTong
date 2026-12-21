@@ -36,7 +36,7 @@ working-directory 为 `ios/`，与 NativeBox 同一套做法）。
   App 内置更新检查靠它比大小，build 没变用户就收不到更新提示。
 - `MARKETING_VERSION` 按语义化版本递增：修 bug 升修订号（如 1.1.0 → 1.1.1），
   加功能升次版本号（如 1.1.0 → 1.2.0），大改版升主版本号。
-- 当前版本：`MARKETING_VERSION 1.2.1` / `CURRENT_PROJECT_VERSION 4`。
+- 当前版本：`MARKETING_VERSION 1.3.0` / `CURRENT_PROJECT_VERSION 5`。
 
 更新源是公开仓库 `Yukioooooo0/GongShangTong` 的 `version.json`，
 App 启动时静默检查（每天最多一次），账号页也可手动「检查更新」；
