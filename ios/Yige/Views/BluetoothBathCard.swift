@@ -551,10 +551,9 @@ struct BluetoothBathCard: View {
             TimelineView(.periodic(
                 from: bath.consumptionStart ?? bath.sessionStartedAt ?? Date(),
                 by: 1)) { context in
-                let start = bath.consumptionStart ?? bath.sessionStartedAt
-                let elapsed = start.map {
-                    max(0, Int(context.date.timeIntervalSince($0)))
-                } ?? 0
+                // 显示出口统一走管理器钳制：异常时长（负数/超 24
+                // 小时）不许上屏，回退本地开阀时刻计时。
+                let elapsed = bath.displayElapsedSeconds(at: context.date)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(elapsedText(elapsed))
                         .font(.system(size: 40, weight: .bold))
@@ -697,7 +696,9 @@ struct BluetoothBathCard: View {
                                          style: .continuous))
     }
 
-    private func elapsedText(_ seconds: Int) -> String {
+    private func elapsedText(_ rawSeconds: Int) -> String {
+        // 最后一道钳制：任何异常值都不许原样上屏。
+        let seconds = min(86_400, max(0, rawSeconds))
         if seconds >= 3600 {
             return String(format: "%d:%02d:%02d",
                           seconds / 3600, (seconds / 60) % 60, seconds % 60)

@@ -494,14 +494,13 @@ struct RechargeView: View {
                 amount: amount,
                 balanceBefore: balanceBefore)
         } catch let error as RechargeError {
+            // 只展示干净中文提示；字段名/extJson 结构等诊断细节
+            // 已进全量日志，内部信息绝不上屏。
             try? await Task.sleep(nanoseconds: 350_000_000)
-            if case .noPayTarget(let diagnostic) = error {
-                activeAlert = .message(
-                    title: "提示",
-                    text: (error.userFacingMessage ?? "打开付款页面失败")
-                        + (diagnostic.isEmpty ? ""
-                            : "\n诊断字段：\(diagnostic)"))
-            }
+            activeAlert = .message(
+                title: "提示",
+                text: error.userFacingMessage
+                    ?? "暂时无法打开付款页，请稍后重试")
         } catch {
             try? await Task.sleep(nanoseconds: 350_000_000)
             if let message = error.userFacingMessage {

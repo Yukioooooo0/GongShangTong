@@ -400,8 +400,9 @@ final class WanxiaoClient {
     }
 
     /// 创建充值订单（真实待支付订单，只在用户居中弹窗确认金额后调用）。
-    /// amountText 为元字符串（如 "10"、"50.5"）。下单后解析 H5 收银台
-    /// 链接/表单；解析不到抛 RechargeError.noPayTarget，诊断只有字段名。
+    /// amountText 为元字符串（如 "10"、"50.5"）。下单后从
+    /// exData.extJson 等位置解析收银台入口；解析不到抛
+    /// RechargeError.noPayTarget，脱敏结构摘要只进全量日志。
     func createRechargeOrder(account: Account, gateway: RechargeGateway,
                              amountText: String) async throws -> RechargeOrder {
         var inner: [String: Any] = [
@@ -420,14 +421,23 @@ final class WanxiaoClient {
             plain: servicePlain(account: account,
                                 service: "SY_CZ002", inner: inner))
         try Self.throwIfFailed(res)
-        let fields = Self.diagnosticFieldPaths(res)
-        guard let target = Self.parsePayTarget(res) else {
-            // 只把字段名清单带进错误（不记签名全文/凭据/字段值），
-            // 由调用方进全量日志；不再无条件写系统日志。
+        guard let match = Self.parsePayTarget(res) else {
+            // 诊断摘要（字段名 + extJson 结构，脱敏）只带进错误
+            // 供全量日志记录，绝不上屏（见 RechargeView）。
             throw RechargeError.noPayTarget(
-                diagnostic: fields.joined(separator: "、"))
+                diagnostic: Self.rechargeDiagnosticSummary(res))
         }
-        return RechargeOrder(target: target, diagnosticFields: fields)
+        let targetShape: String
+        switch match.target {
+        case .url(let url):
+            targetShape = "链接(\(url.scheme ?? "")://\(url.host ?? ""))"
+        case .html(let html):
+            targetShape = "表单HTML长\(html.count)"
+        }
+        AppLog.shared.log(
+            module: "充值", action: "SY_CZ002下单",
+            result: "已解析收银台入口 来源=\(match.source) \(targetShape)")
+        return RechargeOrder(target: match.target)
     }
 
     /// 响应字段名路径清单（诊断用）：只收集键名，JSON 字符串字段
@@ -458,183 +468,748 @@ final class WanxiaoClient {
         return Array(paths.prefix(100))
     }
 
-    // MARK: 下单响应解析（收银台链接/表单，字段形态未实测，尽量兼容）
+    // MARK: 下单响应解析（收银台入口，extJson 内部形态兼容）
+    //
+    // 1.4.0 真机实测：SY_CZ002 下单成功，data 只有 acccode/
+    // accdescrp/app_id/gateway_id/gateway_type/merchant_olid/olid/
+    // order_no/sign/total_fee/ver，exData 只有 extJson/isPrepay/
+    // pay_order_no/popupflag——收银台入口只能在 exData.extJson 里，
+    // 且旧解析（已知 URL 键 + 内嵌 JSON 递归 + 文本找链接）没找到。
+    // 因此把 extJson 当未知形态递归兼容透：
+    // - JSON 对象 / 嵌套或双重编码 JSON 字符串 / 百分号编码 / base64；
+    // - 直达链接：http(s)、alipays 等支付 scheme、协议相对 //host、
+    //   无 scheme 的 host/path、任意支付 App scheme；
+    // - payUrl/url/redirect/cashier/gateway/action 等键（大小写与
+    //   下划线不敏感），值是字符串或再嵌一层对象都认；
+    // - 表单形态：action+params 对象、action+平铺签名参数、
+    //   params 为参数串/键值数组、整段 form HTML（含实体转义）；
+    // - 支付宝参数串 orderString（app_id+method+sign）：wap/page
+    //   组装 openapi.alipay.com/gateway.do 自动提交表单，app 支付
+    //   组装 alipays orderSuffix 唤起链接；
+    // - 任意键的字符串值兜底扫描（回跳/通知/图标/说明类键除外）。
+    // 银盛 wappay 若只下发 SDK 参数（order_no/sign/app_id/acccode
+    // 等、无网关地址），公开渠道查不到可组装的 H5 网关端点，
+    // 不臆造支付地址：走干净中文提示，extJson 结构摘要（脱敏）
+    // 进全量日志，拿到真实结构后再补对应组装路径。
 
-    private static let payURLKeys = [
-        "payUrl", "pay_url", "paymentUrl", "payment_url",
-        "cashierUrl", "cashier_url", "checkoutUrl", "checkout_url",
-        "redirectUrl", "redirect_url", "jumpUrl", "jump_url",
-        "h5Url", "h5_url", "toUrl", "to_url", "payLink", "orderUrl",
-        "tradeUrl", "wapUrl", "gatewayUrl", "gateWayUrl",
-        "url", "link", "href",
-    ]
-    private static let payHTMLKeys = [
-        "formHtml", "form_html", "payHtml", "pay_html", "payForm",
-        "pay_form", "form", "html", "bodyHtml",
-    ]
-    /// 回跳/通知/图标类链接不是收银台，解析时跳过。
-    private static let nonPayKeys: Set<String> = [
-        "wx_return_url", "returnUrl", "return_url", "callbackUrl",
-        "callback_url", "notifyUrl", "notify_url", "gateway_icon",
-        "icon", "checkBankNoUrl", "sign", "signature",
-    ]
-
-    /// 在下单响应里找付款目标：优先 exData，再 data，再顶层；
-    /// extJson 等内嵌 JSON 字符串递归展开。
-    static func parsePayTarget(_ res: [String: Any]) -> RechargePayTarget? {
-        for key in ["exData", "data"] {
-            if let value = res[key],
-               let target = searchPayTarget(value, depth: 0) {
-                return target
-            }
-        }
-        return searchPayTarget(res, depth: 0)
+    private struct PayTargetMatch {
+        var target: RechargePayTarget
+        /// 入口来源路径（只有键名，如 exData.extJson.payUrl），进日志。
+        var source: String
     }
 
-    private static func searchPayTarget(_ value: Any,
-                                        depth: Int) -> RechargePayTarget? {
-        guard depth <= 6 else { return nil }
+    /// 已知链接键（规范化后：小写、去下划线/连字符）。
+    private static let payURLKeys: Set<String> = [
+        "payurl", "paymenturl", "cashierurl", "checkouturl",
+        "redirecturl", "redirect", "jumpurl", "jump", "h5url",
+        "tourl", "paylink", "orderurl", "tradeurl", "wapurl",
+        "gatewayurl", "gateway", "url", "link", "href", "uri",
+        "payuri", "address", "cashier", "checkout", "endpoint",
+        "deeplink", "applink",
+        "universallink", "invokeurl", "openurl", "targeturl",
+        "target", "destination", "location", "actionurl",
+    ]
+    /// 值是支付参数串/唤起串的键（按字符串形态继续解析）。
+    private static let payStringKeys: Set<String> = [
+        "orderstring", "paystring", "sdkparams", "invokeparams",
+        "payinfo", "orderinfo",
+    ]
+    private static let payHTMLKeys: Set<String> = [
+        "formhtml", "payhtml", "payform", "form", "html", "bodyhtml",
+    ]
+    /// 内嵌容器键：值可能是对象或 JSON 字符串，递归展开。
+    private static let payContainerKeys: Set<String> = [
+        "extjson", "exdata", "extendinfo", "extendedinfo", "payinfo",
+        "paydata", "payparams", "orderinfo", "params", "param",
+        "data", "info", "result", "content", "body", "payload",
+        "bizcontent", "order", "trade", "cashierinfo", "sdkparams",
+        "invokeparams", "requestparams", "formdata", "fields",
+    ]
+    /// 不是收银台的键（回跳/通知/图标等），解析时跳过。
+    private static let nonPayKeys: Set<String> = [
+        "wxreturnurl", "returnurl", "callbackurl", "notifyurl",
+        "gatewayicon", "icon", "checkbanknourl", "sign", "signature",
+    ]
+    /// 兜底扫描时跳过的键名片段（说明/协议/图片类文本里的链接
+    /// 不是收银台）。
+    private static let nonPayKeyFragments = [
+        "return", "callback", "notify", "icon", "prompt", "help",
+        "agreement", "protocol", "privacy", "terms", "qr", "image",
+        "logo", "banner", "advert", "descrp", "description",
+        "message", "msg", "title", "label",
+    ]
+    /// 平铺表单参数里要剔除的元数据键（不是签名参数，带上可能
+    /// 让收银台验签失败）。
+    private static let formMetadataKeys: Set<String> = [
+        "gatewayname", "gatewayicon", "icon", "popupflag",
+        "isprepay", "paytype", "gatewayid", "gatewaytype",
+        "accountid", "pageprompt", "checkbanknourl",
+        "bankcardwhitelistflag", "extjson", "exdata",
+        "message", "msg", "title", "label",
+    ]
+
+    private static func normalizedKey(_ key: String) -> String {
+        key.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// 在下单响应里找付款目标：优先 exData，再 data，再顶层；
+    /// extJson 等内嵌形态递归展开。
+    private static func parsePayTarget(_ res: [String: Any])
+        -> PayTargetMatch? {
+        for key in ["exData", "data"] {
+            if let value = res[key],
+               let match = searchPayTarget(value, depth: 0, path: key) {
+                return match
+            }
+        }
+        return searchPayTarget(res, depth: 0, path: "顶层")
+    }
+
+    private static func searchPayTarget(_ value: Any, depth: Int,
+                                        path: String)
+        -> PayTargetMatch? {
+        guard depth <= 10 else { return nil }
         if let str = value as? String {
-            return payTarget(fromString: str, depth: depth)
+            return payTarget(fromString: str, depth: depth, path: path)
         }
         if let list = value as? [Any] {
-            for item in list {
-                if let target = searchPayTarget(item, depth: depth + 1) {
-                    return target
+            for (index, item) in list.enumerated() {
+                if let match = searchPayTarget(
+                    item, depth: depth + 1, path: "\(path)[\(index)]") {
+                    return match
                 }
             }
             return nil
         }
         guard let dict = value as? [String: Any] else { return nil }
+        // 规范化键 → 原始键（大小写/下划线不敏感匹配）。
+        var keyByNormalized: [String: String] = [:]
+        for key in dict.keys.sorted() {
+            let normalized = normalizedKey(key)
+            if keyByNormalized[normalized] == nil {
+                keyByNormalized[normalized] = key
+            }
+        }
 
-        // url + params 形态（银盛 H5 常见）：拼自动提交表单 POST，
-        // 不能只打开裸 url 丢掉参数。
-        if let form = formTarget(from: dict) { return form }
-
-        // 已知链接字段优先。
-        for key in payURLKeys where !nonPayKeys.contains(key) {
-            if let str = dict[key] as? String,
-               let target = payTarget(fromString: str, depth: depth + 1) {
-                return target
+        // host + path 分开下发时先拼完整地址（带 params 则拼表单）。
+        if let match = combinedHostPathTarget(from: dict, path: path) {
+            return match
+        }
+        // 表单形态优先：action + params/平铺签名参数拼自动提交表单，
+        // 不能只打开裸 action 丢掉参数。
+        if let match = formTarget(from: dict, path: path) {
+            return match
+        }
+        // 已知链接键优先，其次支付参数串键（值可为字符串或再嵌对象）。
+        for normalized in payURLKeys.sorted() + payStringKeys.sorted() {
+            guard !nonPayKeys.contains(normalized),
+                  let key = keyByNormalized[normalized],
+                  let nested = dict[key] else { continue }
+            if let match = searchPayTarget(
+                nested, depth: depth + 1, path: "\(path).\(key)") {
+                return match
             }
         }
-        // 已知表单/HTML 字段。
-        for key in payHTMLKeys {
-            if let str = dict[key] as? String,
-               let target = payTarget(fromString: str, depth: depth + 1) {
-                return target
+        // 已知表单/HTML 键。
+        for normalized in payHTMLKeys.sorted() {
+            guard let key = keyByNormalized[normalized],
+                  let nested = dict[key] else { continue }
+            if let match = searchPayTarget(
+                nested, depth: depth + 1, path: "\(path).\(key)") {
+                return match
             }
         }
-        // 内嵌容器优先递归（extJson/exData/payInfo 等）。
-        for key in ["extJson", "exData", "ext_json", "payInfo", "payData",
-                    "payParams", "orderInfo", "params", "param", "data",
-                    "info", "result"] {
-            if let nested = dict[key],
-               let target = searchPayTarget(nested, depth: depth + 1) {
-                return target
+        // 内嵌容器递归（extJson/exData/payInfo 等）。
+        for normalized in payContainerKeys.sorted() {
+            guard let key = keyByNormalized[normalized],
+                  let nested = dict[key] else { continue }
+            if let match = searchPayTarget(
+                nested, depth: depth + 1, path: "\(path).\(key)") {
+                return match
             }
         }
-        // 兜底：键名含 url/link/href 的链接、含 html/form 的表单，
-        // 以及任意嵌套字典/JSON 字符串。
-        for (key, nested) in dict where !nonPayKeys.contains(key) {
-            let lower = key.lowercased()
-            if let str = nested as? String {
-                if lower.contains("url") || lower.contains("link")
-                    || lower.contains("href")
-                    || lower.contains("html") || lower.contains("form")
-                    || lower.contains("pay") {
-                    if let target = payTarget(fromString: str,
-                                              depth: depth + 1) {
-                        return target
-                    }
-                }
-            } else if nested is [String: Any] || nested is [Any] {
-                if let target = searchPayTarget(nested, depth: depth + 1) {
-                    return target
-                }
-            }
+        // 本层就是支付宝 SDK 参数对象（app_id+method+sign 平铺）。
+        if let match = alipayTarget(
+            pairs: scalarPairs(dict), originalQuery: nil,
+            path: "\(path)(支付宝参数)") {
+            return match
         }
-        return nil
-    }
-
-    /// 字符串形态：表单 HTML / JSON / 直达链接 / 百分号编码链接 /
-    /// 混在文本里的链接，都尽量认出来。
-    private static func payTarget(fromString raw: String,
-                                  depth: Int) -> RechargePayTarget? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, depth <= 6 else { return nil }
-        if text.lowercased().contains("<form") {
-            return .html(wrapFormHTML(text))
-        }
-        if text.hasPrefix("{") || text.hasPrefix("["),
-           let data = text.data(using: .utf8),
-           let obj = try? parseJSON(data) {
-            return searchPayTarget(obj, depth: depth + 1)
-        }
-        if let url = directURL(text) { return .url(url) }
-        if let decoded = text.removingPercentEncoding, decoded != text,
-           let url = directURL(decoded.trimmingCharacters(
-            in: .whitespacesAndNewlines)) {
-            return .url(url)
-        }
-        // 文本里嵌着链接（如 extJson 是带链接的说明串）：取第一个。
-        for scheme in ["https://", "http://", "alipays://", "alipay://"] {
-            if let range = text.range(of: scheme) {
-                let tail = text[range.lowerBound...]
-                let end = tail.firstIndex {
-                    $0.isWhitespace || $0 == "\"" || $0 == "'"
-                        || $0 == "<" || $0 == ">"
-                } ?? tail.endIndex
-                if let url = directURL(String(tail[..<end])) {
-                    return .url(url)
-                }
-            }
-        }
-        return nil
-    }
-
-    private static func directURL(_ text: String) -> URL? {
-        let lower = text.lowercased()
-        let schemes = ["https://", "http://", "alipays://", "alipay://",
-                       "weixin://", "wxpay://"]
-        guard schemes.contains(where: { lower.hasPrefix($0) }) else {
-            return nil
-        }
-        let encoded = text.replacingOccurrences(of: " ", with: "%20")
-        return URL(string: encoded)
-    }
-
-    /// {url/action, params/param/formData/fields:{...}} → 自动提交表单。
-    private static func formTarget(from dict: [String: Any])
-        -> RechargePayTarget? {
-        var action: String?
-        for key in payURLKeys + ["action"] where !nonPayKeys.contains(key) {
-            if let str = dict[key] as? String,
-               str.lowercased().hasPrefix("http") {
-                action = str
-                break
-            }
-        }
-        guard let action else { return nil }
-        for key in ["params", "param", "formData", "fields", "formFields"] {
-            guard let params = asDict(dict[key]), !params.isEmpty else {
+        // 兜底：任意键的字符串值找链接/表单/参数串，任意嵌套
+        // 对象/数组递归；回跳/通知/图标/说明类键跳过。键名排序
+        // 保证每次解析结果确定。
+        for key in dict.keys.sorted() {
+            let normalized = normalizedKey(key)
+            if nonPayKeys.contains(normalized)
+                || nonPayKeyFragments.contains(
+                    where: { normalized.contains($0) }) {
                 continue
             }
-            let inputs = params.keys.sorted().compactMap { name -> String? in
-                let value = params[name]
-                let text: String
-                if let s = value as? String { text = s }
-                else if let n = value as? NSNumber { text = n.stringValue }
-                else { return nil }
-                return "<input type=\"hidden\" name=\"\(htmlEscaped(name))\""
-                    + " value=\"\(htmlEscaped(text))\">"
-            }.joined()
-            guard !inputs.isEmpty else { continue }
-            let form = "<form id=\"pay\" method=\"post\""
-                + " action=\"\(htmlEscaped(action))\">\(inputs)</form>"
-            return .html(wrapFormHTML(form))
+            guard let nested = dict[key] else { continue }
+            if nested is String || nested is [String: Any]
+                || nested is [Any] {
+                if let match = searchPayTarget(
+                    nested, depth: depth + 1, path: "\(path).\(key)") {
+                    return match
+                }
+            }
         }
         return nil
+    }
+
+    /// 字符串形态：JSON（可双重编码）/ 表单 HTML / 直达链接 /
+    /// 百分号编码 / base64 / 参数串 / 文本里嵌着的链接，都尽量认。
+    private static func payTarget(fromString raw: String, depth: Int,
+                                  path: String) -> PayTargetMatch? {
+        guard depth <= 10 else { return nil }
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.count >= 2,
+              (text.hasPrefix("\"") && text.hasSuffix("\""))
+                || (text.hasPrefix("'") && text.hasSuffix("'")) {
+            text = String(text.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+
+        // JSON 对象/数组/字符串（双重编码时内层还是字符串，递归解）。
+        if text.hasPrefix("{") || text.hasPrefix("[")
+            || text.hasPrefix("\""),
+           let data = text.data(using: .utf8),
+           let obj = try? parseJSON(data) {
+            return searchPayTarget(obj, depth: depth + 1, path: path)
+        }
+        // 文本里嵌着 JSON 对象（如说明串 + {...}）。
+        if let first = text.firstIndex(of: "{"),
+           let last = text.lastIndex(of: "}"), first < last {
+            let embedded = String(text[first...last])
+            if embedded != text,
+               let data = embedded.data(using: .utf8),
+               let obj = try? parseJSON(data) {
+                if let match = searchPayTarget(
+                    obj, depth: depth + 1, path: path) {
+                    return match
+                }
+            }
+        }
+        // 表单 HTML（含 &lt; 实体转义、\u003c、\/ 转义形态）。
+        let unescaped = htmlUnescaped(text)
+        if unescaped.lowercased().contains("<form") {
+            return PayTargetMatch(
+                target: .html(wrapFormHTML(unescaped)),
+                source: "\(path)(表单HTML)")
+        }
+        if unescaped != text, unescaped.hasPrefix("{"),
+           let data = unescaped.data(using: .utf8),
+           let obj = try? parseJSON(data) {
+            if let match = searchPayTarget(
+                obj, depth: depth + 1, path: path) {
+                return match
+            }
+        }
+        // 直达链接（http/支付 scheme/协议相对/无 scheme host）。
+        if let url = normalizedPayURL(text)
+            ?? normalizedPayURL(unescaped) {
+            return PayTargetMatch(target: .url(url), source: path)
+        }
+        // 百分号编码整串（可多层，靠 depth 封顶）。
+        if text.contains("%"),
+           let decoded = text.removingPercentEncoding,
+           decoded != text,
+           let match = payTarget(
+               fromString: decoded, depth: depth + 1, path: path) {
+            return match
+        }
+        // base64 整串（解出 JSON/链接/表单才认，签名串解出乱码不认）。
+        if let match = base64PayTarget(text, depth: depth, path: path) {
+            return match
+        }
+        // 参数串：a=b&c=d（支付宝 orderString / 网关+参数 / 链接在
+        // 参数值里）。必须在「文本找链接」之前，否则 orderString 里
+        // 的 return_url 会被误当收银台。
+        if text.contains("=") {
+            let pairs = queryPairs(text)
+            if pairs.count >= 2 {
+                if let match = formTargetFromPairs(
+                    pairs, path: path) {
+                    return match
+                }
+                if let match = alipayTarget(
+                    pairs: pairs, originalQuery: text,
+                    path: "\(path)(支付宝参数串)") {
+                    return match
+                }
+                for (key, value) in pairs
+                where payURLKeys.contains(normalizedKey(key))
+                    && !nonPayKeys.contains(normalizedKey(key)) {
+                    if let url = normalizedPayURL(value) {
+                        return PayTargetMatch(
+                            target: .url(url), source: "\(path).\(key)")
+                    }
+                }
+            }
+        }
+        // 文本里嵌着链接：取第一个支付类 scheme 链接。
+        for scheme in ["https://", "http://", "alipays://",
+                       "alipay://", "weixin://", "wxpay://",
+                       "uppaywallet://", "uppaysdk://"] {
+            if let range = unescaped.range(of: scheme) {
+                let tail = unescaped[range.lowerBound...]
+                let end = tail.firstIndex {
+                    $0.isWhitespace || $0 == "\"" || $0 == "'"
+                        || $0 == "<" || $0 == ">" || $0 == "\\"
+                } ?? tail.endIndex
+                if let url = normalizedPayURL(String(tail[..<end])) {
+                    return PayTargetMatch(
+                        target: .url(url), source: "\(path)(文本内链接)")
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 链接规范化：http(s)/任意支付 scheme/协议相对/无 scheme 的
+    /// host/path 都认；回跳与系统 scheme 不认。
+    private static func normalizedPayURL(_ raw: String) -> URL? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.count >= 2,
+              (text.hasPrefix("\"") && text.hasSuffix("\""))
+                || (text.hasPrefix("'") && text.hasSuffix("'")) {
+            text = String(text.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty, !text.contains(" "),
+              !text.contains("\n") else { return nil }
+        let blockedSchemes: Set<String> = [
+            "tel", "telprompt", "sms", "mailto", "javascript",
+            "data", "blob", "about", "file", "itms-apps",
+            "app-settings", "prefs", "wanxiao", "wmxy", "newcapec",
+            "ncp",
+        ]
+        if let schemeRange = text.range(of: "://") {
+            let scheme = String(text[..<schemeRange.lowerBound])
+                .lowercased()
+            guard let first = scheme.first, first.isLetter,
+                  scheme.allSatisfy({
+                      $0.isLetter || $0.isNumber || $0 == "+"
+                          || $0 == "-" || $0 == "."
+                  }),
+                  !blockedSchemes.contains(scheme) else { return nil }
+            guard let url = URL(string: percentEncodedURLText(text))
+            else { return nil }
+            if scheme == "http" || scheme == "https" {
+                guard let host = url.host, !host.isEmpty else {
+                    return nil
+                }
+            } else {
+                // 支付 App scheme 至少要有 host 或路径/参数。
+                guard (url.host?.isEmpty == false)
+                    || !url.path.isEmpty || url.query != nil
+                else { return nil }
+            }
+            return url
+        }
+        if text.hasPrefix("//") {
+            return normalizedPayURL("https:" + text)
+        }
+        // 相对路径收银台（/cashier/…?order=…）：按下单服务域名
+        // 解析；只认带支付语义关键词的路径，避免误认普通路径串。
+        if text.hasPrefix("/") {
+            let lower = text.lowercased()
+            let keywords = ["pay", "cashier", "order", "trade",
+                            "checkout", "gateway", "recharge",
+                            "charge"]
+            if keywords.contains(where: { lower.contains($0) }) {
+                return URL(string: percentEncodedURLText(
+                    "https://app.17wanxiao.com" + text))
+            }
+            return nil
+        }
+        // 无 scheme 的 host/path?query（如 open.ysepay.com/cashier?…）。
+        // 要求带路径或参数，避免把 alipay.trade.wap.pay 这类点分
+        // 标识误当域名。
+        if text.contains("/") || text.contains("?") {
+            let hostPart = text.split(
+                whereSeparator: { $0 == "/" || $0 == "?" })
+                .first.map(String.init) ?? ""
+            let hostLabels = hostPart.split(separator: ".")
+            let lastLabel = hostLabels.last.map(String.init) ?? ""
+            let tld = lastLabel.split(separator: ":")
+                .first.map(String.init) ?? ""
+            if hostLabels.count >= 2,
+               hostPart.allSatisfy({
+                   $0.isLetter || $0.isNumber || $0 == "-"
+                       || $0 == "." || $0 == ":"
+               }),
+               tld.count >= 2,
+               tld.allSatisfy({ $0.isLetter }) {
+                return URL(
+                    string: percentEncodedURLText("https://" + text))
+            }
+        }
+        // 无 // 的支付 scheme（alipays:platformapi/… 一类）。
+        if let colon = text.firstIndex(of: ":") {
+            let scheme = String(text[..<colon]).lowercased()
+            if ["alipays", "alipay", "weixin", "wxpay",
+                "uppaywallet", "uppaysdk"].contains(scheme) {
+                return URL(string: percentEncodedURLText(text))
+            }
+        }
+        return nil
+    }
+
+    /// URL 文本里的空格与非 ASCII 字符百分号编码，其余原样保留
+    /// （查询参数的 & = % 等结构字符不动）。
+    private static func percentEncodedURLText(_ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars {
+            if scalar.value > 127 || scalar == " " {
+                for byte in String(scalar).utf8 {
+                    result += String(format: "%%%02X", byte)
+                }
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    /// HTML 实体与 JSON 转义还原（&lt;form、\u003cform、https:\/\/）。
+    private static func htmlUnescaped(_ text: String) -> String {
+        var result = text
+        for (escaped, plain) in [
+            ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""),
+            ("&#39;", "'"), ("&apos;", "'"),
+            ("\\u003c", "<"), ("\\u003e", ">"), ("\\u0026", "&"),
+            ("\\u0022", "\""), ("\\u002f", "/"), ("\\/", "/"),
+            ("\\\"", "\""),
+        ] {
+            result = result.replacingOccurrences(
+                of: escaped, with: plain)
+        }
+        // &amp; 最后还原，避免把 &amp;lt; 二次还原成 <。
+        return result.replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private static func base64PayTarget(_ text: String, depth: Int,
+                                        path: String)
+        -> PayTargetMatch? {
+        guard text.count >= 20, text.count % 4 == 0,
+              text.allSatisfy({
+                  $0.isLetter || $0.isNumber || $0 == "+"
+                      || $0 == "/" || $0 == "="
+              }),
+              let data = Data(base64Encoded: text),
+              let decoded = String(data: data, encoding: .utf8)
+        else { return nil }
+        let trimmed = decoded.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+            || trimmed.contains("://")
+            || trimmed.lowercased().contains("<form")
+        else { return nil }
+        return payTarget(fromString: trimmed, depth: depth + 1,
+                         path: "\(path)(base64)")
+    }
+
+    /// 参数串拆键值对：值做百分号解码，+ 原样保留（签名里的 +
+    /// 不是空格，表单提交时浏览器会再编码）。
+    private static func queryPairs(_ text: String)
+        -> [(String, String)] {
+        text.split(separator: "&", omittingEmptySubsequences: true)
+            .compactMap { part in
+                guard let equal = part.firstIndex(of: "=") else {
+                    return nil
+                }
+                let key = String(part[..<equal])
+                let value = String(part[part.index(after: equal)...])
+                guard !key.isEmpty else { return nil }
+                return (key.removingPercentEncoding ?? key,
+                        value.removingPercentEncoding ?? value)
+            }
+    }
+
+    private static func scalarText(_ value: Any?) -> String? {
+        if let text = value as? String { return text }
+        if let number = value as? NSNumber { return number.stringValue }
+        return nil
+    }
+
+    /// 对象里的标量键值对（键名排序，顺序确定）。
+    private static func scalarPairs(_ dict: [String: Any])
+        -> [(String, String)] {
+        dict.keys.sorted().compactMap { key in
+            scalarText(dict[key]).map { (key, $0) }
+        }
+    }
+
+    /// params 容器的各种形态 → 键值对：对象 / JSON 字符串 /
+    /// 参数串 / [{name,value}] / [[k,v]] / ["k=v"]。
+    private static func paramPairs(from value: Any?)
+        -> [(String, String)]? {
+        guard let value else { return nil }
+        if let dict = value as? [String: Any] {
+            let pairs = scalarPairs(dict)
+            return pairs.isEmpty ? nil : pairs
+        }
+        if let text = value as? String {
+            if let dict = asDict(text) { return paramPairs(from: dict) }
+            let pairs = queryPairs(text)
+            return pairs.isEmpty ? nil : pairs
+        }
+        if let list = value as? [Any] {
+            var pairs: [(String, String)] = []
+            for item in list {
+                if let dict = item as? [String: Any] {
+                    var name: String?
+                    var fieldValue: String?
+                    for (key, nested) in dict {
+                        let normalized = normalizedKey(key)
+                        if ["name", "key", "field"].contains(normalized) {
+                            name = scalarText(nested)
+                        } else if normalized == "value" {
+                            fieldValue = scalarText(nested)
+                        }
+                    }
+                    if let name, let fieldValue {
+                        pairs.append((name, fieldValue))
+                    }
+                } else if let pair = item as? [Any], pair.count >= 2,
+                          let name = scalarText(pair[0]),
+                          let fieldValue = scalarText(pair[1]) {
+                    pairs.append((name, fieldValue))
+                } else if let text = item as? String {
+                    pairs.append(contentsOf: queryPairs(text))
+                }
+            }
+            return pairs.isEmpty ? nil : pairs
+        }
+        return nil
+    }
+
+    /// {host/baseUrl, path} 分开下发 → 拼完整收银台地址；
+    /// 同时带 params 容器时拼自动提交表单。
+    private static func combinedHostPathTarget(
+        from dict: [String: Any], path: String) -> PayTargetMatch? {
+        var host: String?
+        for normalized in ["host", "baseurl", "serverurl",
+                           "gatewayhost", "domain"] {
+            guard let key = dict.keys.first(where: {
+                normalizedKey($0) == normalized
+            }), let text = scalarText(dict[key]) else { continue }
+            // host 可能是裸域名（open.ysepay.com），补 https 再认。
+            let hostText = text.contains("://")
+                ? text : "https://" + text
+            guard let url = normalizedPayURL(hostText),
+                  url.scheme == "http" || url.scheme == "https"
+            else { continue }
+            host = url.absoluteString
+            break
+        }
+        guard let host else { return nil }
+        for normalized in ["path", "uri", "actionpath",
+                           "cashierpath", "urlpath", "pathname"] {
+            guard let key = dict.keys.first(where: {
+                normalizedKey($0) == normalized
+            }), let text = scalarText(dict[key]),
+                  text.hasPrefix("/") else { continue }
+            let base = host.hasSuffix("/")
+                ? String(host.dropLast()) : host
+            let full = base + text
+            guard let url = URL(string: percentEncodedURLText(full))
+            else { continue }
+            for paramsNormalized in ["params", "param", "formdata",
+                                     "fields", "requestparams"] {
+                guard let paramsKey = dict.keys.first(where: {
+                    normalizedKey($0) == paramsNormalized
+                }), let pairs = paramPairs(from: dict[paramsKey]),
+                      !pairs.isEmpty else { continue }
+                return PayTargetMatch(
+                    target: .html(formHTML(
+                        action: full, method: "post", params: pairs)),
+                    source: "\(path)(host+path表单)")
+            }
+            return PayTargetMatch(
+                target: .url(url), source: "\(path)(host+path)")
+        }
+        return nil
+    }
+
+    /// {action/gateway/url, params:{...}} 或 {action, 平铺签名参数}
+    /// → 自动提交表单。平铺形态只认明确的 action/gateway 键，
+    /// 或带 sign 的签名参数集，避免把「链接+元数据」误拼成表单。
+    private static func formTarget(from dict: [String: Any],
+                                   path: String) -> PayTargetMatch? {
+        let actionKeys = [
+            "action", "formaction", "gateway", "gatewayurl",
+            "cashierurl", "payurl", "redirecturl", "jumpurl",
+            "h5url", "url", "endpoint", "serverurl",
+        ]
+        var action: String?
+        var actionKey: String?
+        var actionNormalized = ""
+        for normalized in actionKeys {
+            guard let key = dict.keys.first(where: {
+                normalizedKey($0) == normalized
+            }), let text = scalarText(dict[key]),
+                  let url = normalizedPayURL(text),
+                  url.scheme == "http" || url.scheme == "https"
+            else { continue }
+            action = url.absoluteString
+            actionKey = key
+            actionNormalized = normalized
+            break
+        }
+        guard let action, let actionKey else { return nil }
+
+        var params: [(String, String)] = []
+        for normalized in ["params", "param", "formdata", "fields",
+                           "formfields", "requestparams", "payparams",
+                           "data"] {
+            guard let key = dict.keys.first(where: {
+                normalizedKey($0) == normalized
+            }), let pairs = paramPairs(from: dict[key]),
+                  !pairs.isEmpty else { continue }
+            params = pairs
+            break
+        }
+        if params.isEmpty {
+            let flat = scalarPairs(dict).filter { key, _ in
+                let normalized = normalizedKey(key)
+                if key == actionKey
+                    || formMetadataKeys.contains(normalized) {
+                    return false
+                }
+                // method=GET/POST 是表单方法不是参数；
+                // method=alipay.* 是签名参数，必须保留。
+                if normalized == "method",
+                   let methodText = scalarText(dict[key])?.lowercased(),
+                   methodText == "get" || methodText == "post" {
+                    return false
+                }
+                return true
+            }
+            let flatNormalized = Set(flat.map { normalizedKey($0.0) })
+            let explicitAction = ["action", "formaction", "gateway",
+                                  "gatewayurl", "endpoint"]
+                .contains(actionNormalized)
+            let looksSigned = flatNormalized.contains("sign")
+                && !flatNormalized.isDisjoint(with: [
+                    "appid", "orderno", "totalfee", "method",
+                    "merchantolid", "acccode",
+                ])
+            guard explicitAction || looksSigned, !flat.isEmpty
+            else { return nil }
+            params = flat
+        }
+        // method 键若是 GET/POST 是表单方法；alipay.trade.* 是
+        // 签名参数本身，已在 params 里，表单方法用 POST。
+        var formMethod = "post"
+        if let methodKey = dict.keys.first(where: {
+            normalizedKey($0) == "method"
+        }), let methodText = scalarText(dict[methodKey])?.lowercased(),
+           methodText == "get" || methodText == "post" {
+            formMethod = methodText
+        }
+        return PayTargetMatch(
+            target: .html(formHTML(
+                action: action, method: formMethod, params: params)),
+            source: "\(path).\(actionKey)(表单)")
+    }
+
+    /// 参数串里带网关地址：action/gateway/url 参数 + 其余参数
+    /// 拼表单（其余参数为空时由调用方按直达链接处理）。
+    private static func formTargetFromPairs(
+        _ pairs: [(String, String)], path: String) -> PayTargetMatch? {
+        for (index, pair) in pairs.enumerated() {
+            let normalized = normalizedKey(pair.0)
+            guard ["action", "formaction", "gateway", "gatewayurl",
+                   "cashierurl", "endpoint"].contains(normalized),
+                  let url = normalizedPayURL(pair.1),
+                  url.scheme == "http" || url.scheme == "https"
+            else { continue }
+            var rest = pairs
+            rest.remove(at: index)
+            guard !rest.isEmpty else { return nil }
+            return PayTargetMatch(
+                target: .html(formHTML(
+                    action: url.absoluteString, method: "post",
+                    params: rest)),
+                source: "\(path).\(pair.0)(表单)")
+        }
+        return nil
+    }
+
+    /// 支付宝 SDK 参数（app_id + method=alipay.* + sign）组装：
+    /// wap/page 支付走 openapi.alipay.com/gateway.do 表单，
+    /// app 支付走 alipays orderSuffix 唤起。银盛H5 渠道最终是
+    /// 支付宝付款，extJson 若下发的是这套参数即可直接打开。
+    private static func alipayTarget(
+        pairs: [(String, String)], originalQuery: String?,
+        path: String) -> PayTargetMatch? {
+        var byNormalized: [String: String] = [:]
+        for (key, value) in pairs {
+            byNormalized[normalizedKey(key)] = value
+        }
+        guard byNormalized["appid"] != nil,
+              byNormalized["sign"] != nil,
+              let method = byNormalized["method"],
+              method.hasPrefix("alipay.") else { return nil }
+        // 组装时只带支付宝已知参数，剔除 popupflag/gateway_type
+        // 等渠道元数据，避免收银台因未知参数验签失败；参数串形态
+        // 的 originalQuery 原样保留（服务端已按整串签名）。
+        let alipayParamKeys: Set<String> = [
+            "appid", "method", "format", "charset", "signtype",
+            "sign", "timestamp", "version", "notifyurl",
+            "returnurl", "bizcontent", "appauthtoken", "authtoken",
+            "productcode", "outtradeno", "totalamount", "subject",
+            "body", "timeoutexpress", "quiturl", "passbackparams",
+            "promoparams", "extendparams", "enablepaychannels",
+            "disablepaychannels", "storeid", "specifiedchannel",
+            "businessparams", "extuserinfo", "submerchant",
+            "merchantorderno", "sellerid", "goodsdetail",
+            "royaltyinfo", "settleinfo", "invoiceinfo",
+            "agreementsignparams",
+        ]
+        let filteredPairs = pairs.filter {
+            alipayParamKeys.contains(normalizedKey($0.0))
+        }
+        if method.contains("app") {
+            let builtQuery = filteredPairs.map {
+                "\(percentEncodedComponent($0.0))"
+                    + "=\(percentEncodedComponent($0.1))"
+            }.joined(separator: "&")
+            let query = originalQuery ?? builtQuery
+            let suffix = query.addingPercentEncoding(
+                withAllowedCharacters: .alphanumerics) ?? query
+            guard let url = URL(
+                string: "alipays://platformapi/startapp"
+                    + "?appId=20000125&orderSuffix=\(suffix)")
+            else { return nil }
+            return PayTargetMatch(target: .url(url), source: path)
+        }
+        return PayTargetMatch(
+            target: .html(formHTML(
+                action: "https://openapi.alipay.com/gateway.do",
+                method: "post", params: filteredPairs)),
+            source: path)
+    }
+
+    private static func percentEncodedComponent(_ text: String)
+        -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return text.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? text
+    }
+
+    private static func formHTML(action: String, method: String,
+                                 params: [(String, String)]) -> String {
+        let inputs = params.map { name, value in
+            "<input type=\"hidden\" name=\"\(htmlEscaped(name))\""
+                + " value=\"\(htmlEscaped(value))\">"
+        }.joined()
+        let form = "<form id=\"pay\" method=\"\(method)\""
+            + " action=\"\(htmlEscaped(action))\">\(inputs)</form>"
+        return wrapFormHTML(form)
     }
 
     private static func wrapFormHTML(_ body: String) -> String {
@@ -656,6 +1231,119 @@ final class WanxiaoClient {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
     }
+
+    // MARK: 下单诊断摘要（只进全量日志，绝不上屏）
+
+    /// 解析不到收银台入口时的脱敏结构摘要：字段名路径 +
+    /// extJson 内部结构（键名/类型/长度/链接 host/参数串键名），
+    /// 不记 sign 等任何字段值全文（枚举类短值除外）。
+    static func rechargeDiagnosticSummary(_ res: [String: Any])
+        -> String {
+        let fields = diagnosticFieldPaths(res)
+            .joined(separator: "、")
+        var extJson: Any?
+        var extPath = "extJson缺失"
+        for containerKey in ["exData", "data"] {
+            if let container = asDict(res[containerKey]),
+               let value = container["extJson"] {
+                extJson = value
+                extPath = "\(containerKey).extJson"
+                break
+            }
+        }
+        if extJson == nil, let value = res["extJson"] {
+            extJson = value
+            extPath = "extJson"
+        }
+        // extJson 结构在前：截断时先保它，字段清单可丢尾。
+        let summary = "\(extPath)("
+            + shapeSummary(extJson, keyHint: "extJson", depth: 0)
+            + ") 字段=\(fields)"
+        return String(summary.prefix(440))
+    }
+
+    private static func shapeSummary(_ value: Any?, keyHint: String,
+                                     depth: Int) -> String {
+        guard let value else { return "缺失" }
+        if depth > 3 {
+            if let dict = value as? [String: Any] {
+                return "对象(\(dict.count)键)"
+            }
+            if let list = value as? [Any] {
+                return "数组(\(list.count)项)"
+            }
+            return "值"
+        }
+        if let dict = value as? [String: Any] {
+            let entries = dict.keys.sorted().prefix(24).map { key in
+                "\(key)(\(shapeSummary(dict[key], keyHint: key, depth: depth + 1)))"
+            }
+            return "对象{\(entries.joined(separator: ","))}"
+        }
+        if let list = value as? [Any] {
+            let first = list.first.map {
+                shapeSummary($0, keyHint: keyHint, depth: depth + 1)
+            } ?? "空"
+            return "数组[\(list.count)项:\(first)]"
+        }
+        if let text = value as? String {
+            return stringShapeSummary(
+                text, keyHint: keyHint, depth: depth)
+        }
+        if value is NSNumber { return "数字/布尔" }
+        return "其它类型"
+    }
+
+    private static func stringShapeSummary(_ text: String,
+                                           keyHint: String,
+                                           depth: Int) -> String {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        // 枚举类短值（method/action 等）本身就是结构信息，可记原值。
+        let enumKeys: Set<String> = [
+            "method", "action", "paytype", "gatewaytype", "type",
+            "status", "code", "result", "ver", "version",
+            "signtype", "charset", "currency",
+        ]
+        if enumKeys.contains(normalizedKey(keyHint)),
+           trimmed.count <= 40,
+           trimmed.allSatisfy({
+               $0.isLetter || $0.isNumber || $0 == "." || $0 == "_"
+                   || $0 == "-"
+           }) {
+            return "字符串\"\(trimmed)\""
+        }
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+            || trimmed.hasPrefix("\"")),
+           let data = trimmed.data(using: .utf8),
+           let obj = try? parseJSON(data) {
+            return "字符串长\(text.count)内嵌"
+                + shapeSummary(obj, keyHint: keyHint, depth: depth + 1)
+        }
+        if let url = normalizedPayURL(trimmed) {
+            return "字符串长\(text.count)链接"
+                + "(\(url.scheme ?? "")://\(url.host ?? ""))"
+        }
+        if htmlUnescaped(trimmed).lowercased().contains("<form") {
+            return "字符串长\(text.count)表单HTML"
+        }
+        if trimmed.contains("="), trimmed.contains("&") {
+            let keys = queryPairs(trimmed).map { $0.0 }
+            if !keys.isEmpty {
+                return "字符串长\(text.count)参数串"
+                    + "(键:\(keys.prefix(20).joined(separator: ",")))"
+            }
+        }
+        if trimmed.contains("%"),
+           let decoded = trimmed.removingPercentEncoding,
+           decoded != trimmed {
+            return "字符串长\(text.count)百分号编码解码后"
+                + stringShapeSummary(
+                    decoded, keyHint: keyHint, depth: depth + 1)
+        }
+        return "字符串长\(text.count)"
+    }
+
 
     // MARK: - 智慧水电 H5
 

@@ -721,6 +721,10 @@ class BleBathController(
         pollJob = scope.launch {
             var firstSuccessLogged = false
             var failures = 0
+            // consumptionTime 诊断日志限频：判定形态变化时记，形态不变
+            // 每分钟记一条快照（717ms 一轮逐条记会冲掉全量日志）。
+            var lastConsumptionVerdictKind = ""
+            var lastConsumptionLoggedAtMillis = 0L
             while (gen == generation && phase == Phase.Using) {
                 val cycleStart = System.currentTimeMillis()
                 var succeeded = false
@@ -750,6 +754,9 @@ class BleBathController(
                             "状态轮询首轮成功 type=4" +
                                 " 金额=${jsonInt(noti.opt("consumptionAmount"))}分"
                         )
+                        // 字段名清单（只有名字、无值）：consumptionTime
+                        // 缺失或改名时靠这条定位，不用猜。
+                        log("状态轮询 type=4 字段=${noti.keys().asSequence().joinToString(",")}")
                     }
                     val waterStatus = jsonInt(noti.opt("waterControlStatus"))
                     if (waterStatus != 0) {
@@ -757,19 +764,26 @@ class BleBathController(
                         break
                     }
                     amountFen = jsonInt(noti.opt("consumptionAmount"))
-                    val consumptionTime = jsonLong(noti.opt("consumptionTime"))
-                    if (consumptionTime > 0) {
-                        val startEpochMillis = if (consumptionTime > 1_000_000_000_000L) {
-                            consumptionTime
-                        } else {
-                            consumptionTime * 1000
-                        }
-                        val elapsed = System.currentTimeMillis() - startEpochMillis
-                        // 计费起点合理（0～24 小时内）才用它还原已用时长。
-                        if (elapsed in 0..24 * 60 * 60 * 1000L) {
-                            usageStartedAtMillis = startEpochMillis
-                        }
+                    // consumptionTime 形态不定：可能是计费起点时间戳
+                    // （秒/毫秒），也可能是小数值已用时长（秒/毫秒）。
+                    // 逐形态判定（见 classifyConsumptionTime），异常值
+                    // 保留本地起点，绝不把 Unix 秒当时长显示。
+                    val rawConsumptionTime = noti.opt("consumptionTime")
+                    val nowMillis = System.currentTimeMillis()
+                    val verdict = classifyConsumptionTime(rawConsumptionTime, nowMillis)
+                    if (verdict.kind != lastConsumptionVerdictKind ||
+                        nowMillis - lastConsumptionLoggedAtMillis >= 60_000L
+                    ) {
+                        lastConsumptionVerdictKind = verdict.kind
+                        lastConsumptionLoggedAtMillis = nowMillis
+                        log(
+                            "状态轮询 consumptionTime原始值=" +
+                                AppLog.diagnosticNumber(rawConsumptionTime) +
+                                " 类型=${jsonTypeName(rawConsumptionTime)}" +
+                                " 判定=${verdict.description}"
+                        )
                     }
+                    verdict.startMillis?.let { usageStartedAtMillis = it }
                     statusText = "使用中"
                 } catch (e: CancellationException) {
                     throw e
@@ -900,14 +914,40 @@ class BleBathController(
             val frame = client.blueFrame("EndConsumption", blueParams())
             val noti = exchange(conn, TYPE_END, frame, EXCHANGE_TIMEOUT_MS)
             val resultcode = jsonInt(noti.opt("resultcode"))
-            log(
-                "关阀应答 type=5 resultcode=$resultcode" +
-                    " 金额=${jsonInt(noti.opt("amount"))}分"
-            )
             val amount = jsonInt(noti.opt("amount"))
             if (amount > 0) amountFen = amount
+            // 关阀应答的 time 原始值只读取记录、不采用：它到底是时长
+            // 还是时间戳未经真机证实，最终用时仍按本地起点算（钳制
+            // 见 elapsedText 与下方起点合理性检查），避免再把 Unix
+            // 秒当时长显示成几十万小时。判定描述只为对照日志形态。
+            val rawEndTime = noti.opt("time")
+            val endVerdict = classifyConsumptionTime(
+                rawEndTime, System.currentTimeMillis(),
+            )
+            log(
+                "关阀应答 type=5 resultcode=$resultcode 金额=${amount}分" +
+                    " time原始值=${AppLog.diagnosticNumber(rawEndTime)}" +
+                    " 类型=${jsonTypeName(rawEndTime)}" +
+                    " 形态判定=${endVerdict.description}（仅记录不采用）"
+            )
+            log("关阀应答 type=5 字段=${noti.keys().asSequence().joinToString(",")}")
+            val nowMillis = System.currentTimeMillis()
+            val localElapsedMillis = nowMillis - usageStartedAtMillis
             val elapsedText = elapsedText(
-                (System.currentTimeMillis() - usageStartedAtMillis) / 1000
+                if (usageStartedAtMillis > 0 &&
+                    localElapsedMillis in 0..MAX_USAGE_ELAPSED_MS
+                ) {
+                    localElapsedMillis / 1000
+                } else {
+                    // 起点缺失/异常（如被清零）：用时按 0 显示，
+                    // 不拿当前 Unix 时间冒充已用时长。
+                    log(
+                        "结束用时本地起点异常（起点=" +
+                            AppLog.diagnosticNumber(usageStartedAtMillis) +
+                            "），用时按 0 显示"
+                    )
+                    0L
+                }
             )
             if (resultcode == 1) {
                 val record = jsonRecord(noti.opt("record"))
@@ -1276,12 +1316,6 @@ class BleBathController(
         else -> 0
     }
 
-    private fun jsonLong(value: Any?): Long = when (value) {
-        is Number -> value.toLong()
-        is String -> value.toLongOrNull() ?: value.toDoubleOrNull()?.toLong() ?: 0L
-        else -> 0L
-    }
-
     /** record 可能是字符串，也可能是对象/数组，上传时统一成字符串。 */
     private fun jsonRecord(value: Any?): String = when (value) {
         is String -> value
@@ -1295,8 +1329,112 @@ class BleBathController(
 
     private fun moneyText(fen: Int): String = "¥%.2f".format(fen / 100.0)
 
+    /** consumptionTime/time 的形态判定结果：[startMillis] 非空才可采用为计费起点。 */
+    private data class ConsumptionTimeVerdict(
+        val kind: String,
+        val startMillis: Long?,
+        val description: String,
+    )
+
+    /**
+     * 判定 consumptionTime（轮询）/ time（结束）的形态，返回可采用的
+     * 计费起点。真机曾把 Unix 秒当时长显示成 499408:13:34，根源是
+     * 形态没分清就直接套公式；这里逐形态识别、全部封顶 24 小时：
+     * - 时间戳秒/毫秒：还原起点距今 0～24 小时内才采用；
+     * - 小数值已用时长：>86400 且 ≤86400000 只能是毫秒时长；
+     *   ≤86400 时秒/毫秒两种读法都成立（毫秒读法 ≤86.4 秒），
+     *   新开阀时本地起点可信、取与本地已用更接近的读法；恢复上次
+     *   用水时本地起点不可信，默认按秒读，但秒读法超过单次限时
+     *   +30 分钟宽限时改按毫秒读（真时长到限时会自动停水，
+     *   不可能远超限时；毫秒时长超过 86.4 秒后本就无歧义）；
+     * - 缺失/非数字/非正/超出以上全部范围：不采用，保留本地起点。
+     */
+    private fun classifyConsumptionTime(
+        raw: Any?,
+        nowMillis: Long,
+    ): ConsumptionTimeVerdict {
+        val value = when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+                ?: raw.trim().toDoubleOrNull()?.toLong()
+            else -> null
+        } ?: return ConsumptionTimeVerdict(
+            "missing", null, "缺失或非数字，保留本地起点",
+        )
+        if (value <= 0) {
+            return ConsumptionTimeVerdict(
+                "nonpositive", null, "非正值，保留本地起点",
+            )
+        }
+        // 时间戳形态（先判大数值，避免把 Unix 秒误读成时长）。
+        if (value in (nowMillis - MAX_USAGE_ELAPSED_MS) / 1000..nowMillis / 1000) {
+            return ConsumptionTimeVerdict(
+                "epoch-seconds", value * 1000,
+                "计费起点时间戳(秒)，已用${(nowMillis - value * 1000) / 1000}秒",
+            )
+        }
+        if (value in nowMillis - MAX_USAGE_ELAPSED_MS..nowMillis) {
+            return ConsumptionTimeVerdict(
+                "epoch-millis", value,
+                "计费起点时间戳(毫秒)，已用${(nowMillis - value) / 1000}秒",
+            )
+        }
+        // 小数值已用时长形态。
+        if (value > MAX_USAGE_ELAPSED_SECONDS &&
+            value <= MAX_USAGE_ELAPSED_MS
+        ) {
+            return ConsumptionTimeVerdict(
+                "duration-millis", nowMillis - value,
+                "已用时长(毫秒)，已用${value / 1000}秒",
+            )
+        }
+        if (value <= MAX_USAGE_ELAPSED_SECONDS) {
+            val secondsElapsedMillis = value * 1000
+            val localElapsedMillis = nowMillis - usageStartedAtMillis
+            val useMillis = if (!isContinue && usageStartedAtMillis > 0 &&
+                localElapsedMillis in 0..MAX_USAGE_ELAPSED_MS
+            ) {
+                // 新开阀：本地起点可信，取更接近本地已用的读法；
+                // 值 <1000 时优先按秒（毫秒读法不足 1 秒，首轮
+                // 轮询的本地已用本就接近 0，接近程度不可靠）。
+                value >= 1000 &&
+                    kotlin.math.abs(value - localElapsedMillis) <
+                    kotlin.math.abs(secondsElapsedMillis - localElapsedMillis)
+            } else {
+                // 恢复用水：默认按秒；秒读法远超单次限时才改按毫秒。
+                value > effectiveLimit.maxTimeMinutes * 60L + 1800L
+            }
+            return if (useMillis) {
+                ConsumptionTimeVerdict(
+                    "duration-millis-small", nowMillis - value,
+                    "已用时长(毫秒)，已用${value / 1000}秒",
+                )
+            } else {
+                ConsumptionTimeVerdict(
+                    "duration-seconds", nowMillis - secondsElapsedMillis,
+                    "已用时长(秒)，已用${value}秒",
+                )
+            }
+        }
+        return ConsumptionTimeVerdict(
+            "out-of-range", null, "超出时间戳与时长合理范围，保留本地起点",
+        )
+    }
+
+    /** JSON 值的类型名（诊断日志用，只报类型不报内容）。 */
+    private fun jsonTypeName(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "缺失"
+        is String -> "字符串"
+        is Number -> "数字(${value.javaClass.simpleName})"
+        is Boolean -> "布尔"
+        is JSONObject -> "对象"
+        is org.json.JSONArray -> "数组"
+        else -> value.javaClass.simpleName
+    }
+
     private fun elapsedText(seconds: Long): String {
-        val safe = seconds.coerceAtLeast(0)
+        // 上限钳制 24 小时：任何上游异常都不能再显示几十万小时。
+        val safe = seconds.coerceIn(0, MAX_USAGE_ELAPSED_SECONDS)
         return if (safe >= 3600) {
             "%d:%02d:%02d".format(safe / 3600, safe % 3600 / 60, safe % 60)
         } else {
@@ -1325,6 +1463,10 @@ class BleBathController(
         // getWaterParam 实测默认：1000 分 / 60 分钟（文档 5.0）。
         private const val DEFAULT_MAX_FARE_FEN = 1000
         private const val DEFAULT_MAX_TIME_MINUTES = 60
+
+        /** 单次用水已用时长合理上限 24 小时（判定与显示钳制共用）。 */
+        private const val MAX_USAGE_ELAPSED_SECONDS = 24L * 60 * 60
+        private const val MAX_USAGE_ELAPSED_MS = MAX_USAGE_ELAPSED_SECONDS * 1000
 
         /** 16 进制字符串转十进制（poscode / authenticationRandom / customerid）。 */
         internal fun parseHexLong(hex: String): Long {

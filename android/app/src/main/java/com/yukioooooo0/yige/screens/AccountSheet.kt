@@ -494,7 +494,7 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
                     Spacer(Modifier.width(10.dp))
                     Switch(
                         checked = AppLog.enabled,
-                        onCheckedChange = { AppLog.setEnabled(it) },
+                        onCheckedChange = { AppLog.updateEnabled(it) },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = t.onPrimary,
                             checkedTrackColor = t.primary,

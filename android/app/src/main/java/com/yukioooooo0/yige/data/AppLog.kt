@@ -78,7 +78,7 @@ object AppLog {
      * 手动开关。打开时记一条开启标记方便确认日志在工作；
      * 关闭后完全不记录（与 iOS 一致，不记关闭标记）。
      */
-    fun setEnabled(value: Boolean) {
+    fun updateEnabled(value: Boolean) {
         synchronized(lock) {
             if (enabled == value) return
             enabled = value
@@ -119,6 +119,62 @@ object AppLog {
             "失败：$message（结果码=$code）"
         }
         log(module, action, detail)
+    }
+
+    /**
+     * 已知非敏感的诊断数值（时间戳/时长等）的记录方式：每 4 位插入
+     * 分隔符分段标注，如 1797·1234·567。这样原始值可完整还原用于
+     * 排查，又不会被 [sanitize] 的「9 位以上连续数字隐藏」误伤；
+     * 脱敏规则本身不放松，手机号/证件号等绝不能走这里——调用方
+     * 必须先确认该字段只是时间/时长类诊断值。非纯数字（日期时间串
+     * 除外，其数字段本就不足 9 位）只报形态与长度，不记原文。
+     */
+    fun diagnosticNumber(value: Any?): String {
+        val raw = when (value) {
+            null -> return "空"
+            is Number -> {
+                val d = value.toDouble()
+                // 整数型浮点（如 1.797E9）还原成整数串再分段。
+                if (d.isFinite() && d == kotlin.math.floor(d) &&
+                    kotlin.math.abs(d) < 1e15
+                ) {
+                    d.toLong().toString()
+                } else {
+                    value.toString()
+                }
+            }
+            is String -> value.trim()
+            // JSONObject.NULL 等空值哨兵的 toString 为 "null"。
+            else -> return if (value.toString() == "null") {
+                "空"
+            } else {
+                "非数字(${value.javaClass.simpleName})"
+            }
+        }
+        if (raw == "null") return "空"
+        if (raw.isEmpty()) return "空"
+        if (DATE_TIME_REGEX.matches(raw)) return raw
+        if (!PLAIN_NUMBER_REGEX.matches(raw)) return "非纯数字(长=${raw.length})"
+        val sign = if (raw.startsWith("-")) "-" else ""
+        val unsigned = raw.removePrefix("-")
+        val intPart = unsigned.substringBefore('.')
+        val fracPart = unsigned.substringAfter('.', "")
+        val grouped = groupDigits(intPart)
+        val groupedFrac = if (fracPart.isEmpty()) "" else "." + groupDigits(fracPart)
+        return sign + grouped + groupedFrac
+    }
+
+    /** 数字串每 4 位一组（从右往左分组，最左一组可不足 4 位）。 */
+    private fun groupDigits(digits: String): String {
+        if (digits.length <= 4) return digits
+        val groups = mutableListOf<String>()
+        var end = digits.length
+        while (end > 0) {
+            val start = maxOf(0, end - 4)
+            groups.add(digits.substring(start, end))
+            end = start
+        }
+        return groups.reversed().joinToString("·")
     }
 
     /** 清空全部日志（开关状态不变）。 */
@@ -172,4 +228,11 @@ object AppLog {
     )
     private val LONG_HEX_REGEX = Regex("""\b[0-9a-fA-F]{24,}\b""")
     private val LONG_DIGITS_REGEX = Regex("""\d{9,}""")
+    private val PLAIN_NUMBER_REGEX = Regex("""-?\d+(\.\d+)?""")
+
+    /** 日期/时间/时长串形态（数字段均不足 9 位，原文进日志不会被脱敏误伤）。 */
+    private val DATE_TIME_REGEX = Regex(
+        """\d{4}[-/]\d{1,2}[-/]\d{1,2}([ T]\d{1,2}:\d{2}(:\d{2})?)?""" +
+            """|\d{1,3}:\d{2}(:\d{2})?"""
+    )
 }

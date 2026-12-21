@@ -229,7 +229,8 @@ final class AppLog: ObservableObject {
     /// - 完美校园服务端错误：结果码 + userFacingMessage（已去掉
     ///   登录失效文案里的上次登录信息尾巴）；
     /// - malformed 只记内部标签（命令名/阶段名，不含字段值）；
-    /// - 充值无付款目标只记字段名清单（不含签名/字段值）；
+    /// - 充值无付款目标记脱敏结构摘要（字段名 + extJson
+    ///   结构，不含签名/字段值全文）；
     /// - 网络错误记中文映射 + URLError 码；
     /// - 其他错误只认含中文的描述，否则记 NSError 域/码，
     ///   绝不原样记英文原文里可能夹带的参数。
@@ -261,10 +262,11 @@ final class AppLog: ObservableObject {
         if let recharge = error as? RechargeError {
             switch recharge {
             case .noPayTarget(let diagnostic):
-                let message = recharge.userFacingMessage ?? "打开付款页面失败"
+                let message = recharge.userFacingMessage
+                    ?? "暂时无法打开付款页，请稍后重试"
                 return diagnostic.isEmpty
                     ? message
-                    : "\(message) 响应字段=\(String(diagnostic.prefix(200)))"
+                    : "\(message) 诊断摘要=\(String(diagnostic.prefix(440)))"
             }
         }
         if let bath = error as? BathError {
@@ -286,10 +288,10 @@ final class AppLog: ObservableObject {
     /// 触发说明某处误传了不该记的内容。
     private static let scrubRules: [(NSRegularExpression, String)] = {
         let rules: [(String, String)] = [
-            // password/token/session/jwt/cookie/secret/key/R1/R2/
+            // password/token/session/jwt/cookie/secret/key/sign/R1/R2/
             // totermdata/验证码/sms/code 等键值对（词边界防误伤
             // retcode/resultcode 这类正常结果码）。
-            (#"(?i)\b(password|passwd|pwd|token|session|jwt|cookie|secret|key|r1|r2|totermdata|验证码|sms|code)\b\s*[:=]\s*[^\s,，;；]+"#,
+            (#"(?i)\b(password|passwd|pwd|token|session|jwt|cookie|secret|key|sign|signature|r1|r2|totermdata|验证码|sms|code)\b\s*[:=]\s*[^\s,，;；]+"#,
              "$1=[已隐藏]"),
             // JWT 三段式。
             (#"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,

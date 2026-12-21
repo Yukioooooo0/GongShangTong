@@ -57,23 +57,23 @@ enum RechargePayTarget: Equatable {
     case html(String)
 }
 
-/// 一次下单的结果：付款目标 + 诊断字段名清单（只有字段名，
-/// 不含签名全文/凭据，解析失败时供截图排查）。
+/// 一次下单的结果：只有付款目标。诊断信息不放这里，
+/// 避免任何内部字段被带到界面上。
 struct RechargeOrder {
     var target: RechargePayTarget
-    var diagnosticFields: [String]
 }
 
-/// 充值专属错误：关联值都是已写好的中文，可直接展示。
+/// 充值专属错误：errorDescription 是干净中文，可直接展示；
+/// diagnostic 是脱敏结构摘要，只进全量日志，绝不上屏。
 enum RechargeError: LocalizedError {
-    /// 下单成功但没解析出收银台链接/表单。diagnostic 只有字段名清单。
+    /// 下单成功但没解析出收银台入口。
     case noPayTarget(diagnostic: String)
 
     var errorDescription: String? {
         switch self {
         case .noPayTarget:
-            return "订单已创建，但没能打开付款页面，请稍后重试；"
-                + "如已扣款请勿重复充值，先下拉刷新核对余额"
+            return "暂时无法打开付款页，请稍后重试；"
+                + "如已扣款请勿重复充值，先核对校园卡余额"
         }
     }
 }

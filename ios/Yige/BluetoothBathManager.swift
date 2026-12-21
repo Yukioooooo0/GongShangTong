@@ -58,8 +58,14 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState?
     @Published private(set) var connectedDeviceName = ""
     @Published private(set) var amountFen = 0
-    /// 计费起点（终端 consumptionTime 还原）；nil 时用 sessionStartedAt 计时。
+    /// 校准后的显示起点：只在服务端 consumptionTime 经多形态判定
+    /// 合理、且与本地计时不冲突时才写入（见 pollOnce 的校准规则）；
+    /// nil 时用 sessionStartedAt 本地计时。绝不把未经校验的服务端
+    /// 原始值直接当 Unix 秒还原起点（1.4.0 实测 consumptionTime
+    /// 实为已用时长秒，当起点还原会显示约 57 年）。
     @Published private(set) var consumptionStart: Date?
+    /// 本地计时起点：开阀成功时刻（继续上次用水时为连接时刻，
+    /// 只作服务端校准失败时的兜底）。
     @Published private(set) var sessionStartedAt: Date?
     @Published private(set) var isContinue = false
     /// 开阀帧已（将）写入终端：此后不许「取消并断开」，
@@ -71,6 +77,24 @@ final class BluetoothBathManager: NSObject, ObservableObject {
 
     var isBusy: Bool {
         phase == .connecting || phase == .starting || phase == .ending
+    }
+
+    /// 使用中已用时长（秒）的唯一显示出口：优先校准起点，其次本地
+    /// 开阀时刻；任一算出负数或超过 24 小时都视为异常不许上屏，
+    /// 回退到另一个起点，两个都异常时钳制到 0...86400。
+    func displayElapsedSeconds(at now: Date) -> Int {
+        for start in [consumptionStart, sessionStartedAt] {
+            guard let start else { continue }
+            let elapsed = now.timeIntervalSince(start)
+            if elapsed >= 0, elapsed <= 86_400 {
+                return Int(elapsed)
+            }
+        }
+        if let sessionStartedAt {
+            let elapsed = now.timeIntervalSince(sessionStartedAt)
+            return min(86_400, max(0, Int(elapsed)))
+        }
+        return 0
     }
 
     // 会话参数（连接成功后填充，断开即清）
@@ -118,6 +142,11 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private var keepAliveRunId = 0
     private var keepAliveCount = 0
     private var pollErrorCount = 0
+    /// 本次用水是否已用服务端时长校准过显示起点。
+    private var hasCalibratedConsumptionStart = false
+    /// 使用中轮询计数与上次已记日志的时间字段判定签名（限频日志）。
+    private var pollStatusCount = 0
+    private var lastLoggedTimeSignature = ""
 
     // 后台循环与代次（断开/取消时递增，旧异步流程自动失效）
     private var keepAliveTask: Task<Void, Never>?
@@ -323,6 +352,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             }
             amountFen = 0
             consumptionStart = nil
+            hasCalibratedConsumptionStart = false
+            lastLoggedTimeSignature = ""
             sessionStartedAt = Date()
             lastNotificationAt = Date()
             if auth.status == 1 {
@@ -572,6 +603,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         log("开阀成功，进入使用中轮询")
         amountFen = 0
         consumptionStart = nil
+        hasCalibratedConsumptionStart = false
+        lastLoggedTimeSignature = ""
         sessionStartedAt = Date()
         lastNotificationAt = Date()
         isContinue = false
@@ -723,12 +756,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             }
             amountFen = Int(WanxiaoClient.asDouble(
                 res["consumptionAmount"]).rounded())
-            let startSeconds = WanxiaoClient.asDouble(res["consumptionTime"])
-            if startSeconds > 0 {
-                let seconds = startSeconds > 1e12
-                    ? startSeconds / 1000 : startSeconds
-                consumptionStart = Date(timeIntervalSince1970: seconds)
-            }
+            applyConsumptionTime(res["consumptionTime"], now: Date())
         } catch let error where error.isCancellationSignal {
             return
         } catch let error as BathError where error.isTerminalTimeout {
@@ -813,6 +841,24 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             let res = try await exchange(
                 label: "EndConsumption", frameHex: frame, expectedType: 5,
                 gen: gen, timeout: 10)
+            // 本次时长在关阀应答到达时定格（不含之后上传记录耗时）：
+            // 服务端 time 同样多形态判定，合理才采用，否则本地计时。
+            let endNow = Date()
+            let endReading = Self.elapsedReading(
+                raw: res["time"], now: endNow, startedAt: startedAt,
+                isEndField: true)
+            let localElapsed = endNow.timeIntervalSince(startedAt)
+            let sessionElapsed = sessionStartedAt.map {
+                endNow.timeIntervalSince($0)
+            } ?? localElapsed
+            var chosenElapsed = localElapsed
+            var durationSource = "本地计时"
+            if let endReading,
+               isContinue
+                || abs(endReading.elapsedSeconds - sessionElapsed) <= 180 {
+                chosenElapsed = endReading.elapsedSeconds
+                durationSource = "服务端time(\(endReading.kind))"
+            }
             var finalAmountFen = amountFen
             if Self.intField(res, "resultcode") == 1 {
                 let endAmount = Int(WanxiaoClient.asDouble(
@@ -830,9 +876,17 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 }
             }
             finishedAmountFen = finalAmountFen
-            finishedDurationSeconds = max(
-                0, Int(Date().timeIntervalSince(startedAt)))
-            log("结束使用成功 消费=\(finalAmountFen)分 时长=\(finishedDurationSeconds)秒")
+            finishedDurationSeconds = min(
+                86_400, max(0, Int(chosenElapsed.rounded())))
+            let endServerSeconds = endReading.map {
+                Int($0.elapsedSeconds.rounded())
+            } ?? -1
+            log("结束使用成功 消费=\(finalAmountFen)分"
+                + " 时长=\(finishedDurationSeconds)秒 采用=\(durationSource)"
+                + " time原始=\(Self.rawTimeFieldDescription(res["time"]))"
+                + " 类型判定=\(endReading?.kind ?? "无法识别")"
+                + " 服务端时长=\(endServerSeconds)秒"
+                + " 本地时长=\(Int(localElapsed.rounded()))秒")
             cleanup()
             phase = .finished
             statusText = ""
@@ -992,6 +1046,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private func beginDiagnosticSession(termcode: String) {
         keepAliveCount = 0
         pollErrorCount = 0
+        pollStatusCount = 0
+        lastLoggedTimeSignature = ""
         log("会话开始 终端码=\(termcode)")
     }
 
@@ -1026,6 +1082,266 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             }
             throw BathError.message("\(stage)失败：服务器出帧异常，请稍后重试")
         }
+    }
+
+    // MARK: - 洗浴时长判定（consumptionTime / time 多形态兼容）
+    //
+    // 文档（docs/bluetooth-shower-api.md 5.4/5.5）称 consumptionTime
+    // 是计费起点 Unix 秒、time 是结束 Unix 秒，前端用 now-该值算时长；
+    // 但 1.4.0 真机实测显示 499408:13:34（约 57 年）——显示秒数恰约
+    // 等于当前 Unix 时间戳，说明实际下发的 consumptionTime 是已用
+    // 时长秒（小数值），被旧代码当起点还原后 now-时长≈当前时间戳。
+    // 因此两个字段都不再信任文档的单一形态，按量级判定：
+    //   0...86400            已用时长秒
+    //   86400...86400000     已用时长毫秒
+    //   接近当前 Unix 秒     起点/结束时刻（秒）
+    //   接近当前 Unix 毫秒   起点/结束时刻（毫秒，微秒同理）
+    //   日期字符串/紧凑日期  起点/结束时刻
+    //   HH:mm:ss、X分Y秒     已用时长
+    // 其余量级一律无法识别：不校准、不上屏，回退本地计时。
+    // 本地计时优先：新开阀时服务端时长与本地差超过 180 秒不校准
+    // （防字段实为分钟等其它单位时把显示带偏）；继续上次用水时本地
+    // 起点未知，服务端合理值直接校准。原始值记全量日志供下次核对。
+
+    /// 一次时长判读结果：已用秒数 + 判定形态（进日志）。
+    private struct BathTimeReading {
+        var elapsedSeconds: Double
+        var kind: String
+    }
+
+    private enum BathTimeValue {
+        case duration(seconds: Double, kind: String)
+        case instant(Date, kind: String)
+    }
+
+    /// 使用中轮询的 consumptionTime 处理：判读 → 与本地计时比对 →
+    /// 合理才校准显示起点；原始值与判定限频记全量日志（首轮、
+    /// 判定变化、每 100 轮），不刷爆 500 条上限。
+    private func applyConsumptionTime(_ raw: Any?, now: Date) {
+        pollStatusCount += 1
+        let reading = Self.elapsedReading(
+            raw: raw, now: now, startedAt: sessionStartedAt,
+            isEndField: false)
+        let localElapsed = sessionStartedAt.map {
+            now.timeIntervalSince($0)
+        }
+        var decision = "无法识别不校准"
+        if let reading {
+            let diff = localElapsed.map {
+                abs(reading.elapsedSeconds - $0)
+            }
+            if isContinue || diff == nil || (diff ?? 0) <= 180 {
+                let currentElapsed = consumptionStart.map {
+                    now.timeIntervalSince($0)
+                }
+                // 首次校准，或与已校准显示漂移超过 10 秒才重校准，
+                // 避免服务端整数秒每轮抖动让显示秒数来回跳。
+                if !hasCalibratedConsumptionStart
+                    || currentElapsed == nil
+                    || abs(reading.elapsedSeconds
+                           - (currentElapsed ?? 0)) > 10 {
+                    consumptionStart = now.addingTimeInterval(
+                        -reading.elapsedSeconds)
+                    hasCalibratedConsumptionStart = true
+                    decision = "已校准显示起点"
+                } else {
+                    decision = "与显示一致不重校准"
+                }
+            } else {
+                decision = "与本地计时差过大不校准"
+            }
+        }
+        let signature = "\(reading?.kind ?? "无法识别")/\(decision)"
+        if pollStatusCount == 1
+            || signature != lastLoggedTimeSignature
+            || pollStatusCount % 100 == 0 {
+            lastLoggedTimeSignature = signature
+            let serverSeconds = reading.map {
+                Int($0.elapsedSeconds.rounded())
+            } ?? -1
+            let localSeconds = localElapsed.map {
+                Int($0.rounded())
+            } ?? -1
+            log("GetControlStatus consumptionTime原始="
+                + Self.rawTimeFieldDescription(raw)
+                + " 类型判定=\(reading?.kind ?? "无法识别")"
+                + " 服务端已用=\(serverSeconds)秒"
+                + " 本地已用=\(localSeconds)秒"
+                + " \(decision)")
+        }
+    }
+
+    /// 把原始字段判读成已用时长：duration 形态直接是时长；
+    /// instant 形态在 consumptionTime 里是起点（now-起点），
+    /// 在结束 time 里是结束时刻（结束-起点）。结果钳制校验：
+    /// 负数（容忍 5 分钟时钟偏差钳到 0）或超 24 小时视为无效。
+    private static func elapsedReading(raw: Any?, now: Date,
+                                       startedAt: Date?,
+                                       isEndField: Bool)
+        -> BathTimeReading? {
+        guard let value = classifyBathTime(raw: raw, now: now)
+        else { return nil }
+        let elapsed: Double
+        let kind: String
+        switch value {
+        case .duration(let seconds, let durationKind):
+            elapsed = seconds
+            kind = durationKind
+        case .instant(let date, let instantKind):
+            if isEndField {
+                guard let startedAt else { return nil }
+                elapsed = date.timeIntervalSince(startedAt)
+            } else {
+                elapsed = now.timeIntervalSince(date)
+            }
+            kind = instantKind
+        }
+        guard elapsed >= -300, elapsed <= 86_400 else { return nil }
+        return BathTimeReading(
+            elapsedSeconds: max(0, elapsed), kind: kind)
+    }
+
+    private static func classifyBathTime(raw: Any?, now: Date)
+        -> BathTimeValue? {
+        if let text = raw as? String {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if let duration = durationStringSeconds(trimmed) {
+                return .duration(seconds: duration, kind: "时长字符串")
+            }
+            if let number = Double(trimmed) {
+                return classifyBathNumber(number, now: now)
+            }
+            if trimmed.lowercased().hasPrefix("0x"),
+               let hex = Int64(trimmed.dropFirst(2), radix: 16) {
+                return classifyBathNumber(Double(hex), now: now)
+            }
+            if let date = bathDateString(trimmed) {
+                return .instant(date, kind: "日期字符串")
+            }
+            return nil
+        }
+        if let number = raw as? NSNumber {
+            return classifyBathNumber(number.doubleValue, now: now)
+        }
+        return nil
+    }
+
+    private static func classifyBathNumber(_ value: Double, now: Date)
+        -> BathTimeValue? {
+        guard value.isFinite, value >= 0 else { return nil }
+        if value <= 86_400 {
+            return .duration(seconds: value, kind: "时长秒")
+        }
+        if value <= 86_400_000 {
+            return .duration(seconds: value / 1000, kind: "时长毫秒")
+        }
+        // 紧凑日期 yyyyMMddHHmmss（14 位，如 20261221221000）。
+        if value >= 20_000_000_000_000, value < 21_000_000_000_000,
+           let date = bathDateString(String(Int64(value))) {
+            return .instant(date, kind: "紧凑日期")
+        }
+        let nowSeconds = now.timeIntervalSince1970
+        // 起点最多 24 小时前、结束时刻不晚于现在 5 分钟（时钟偏差）。
+        for (divisor, kind) in [(1.0, "Unix秒"), (1_000.0, "Unix毫秒"),
+                                (1_000_000.0, "Unix微秒")] {
+            let seconds = value / divisor
+            if seconds >= nowSeconds - 86_400,
+               seconds <= nowSeconds + 300 {
+                return .instant(
+                    Date(timeIntervalSince1970: seconds), kind: kind)
+            }
+        }
+        return nil
+    }
+
+    /// "HH:mm:ss" / "mm:ss" / "X分Y秒" / "X小时Y分Z秒" → 秒。
+    private static func durationStringSeconds(_ text: String) -> Double? {
+        if text.contains(":") {
+            let parts = text.split(separator: ":").map(String.init)
+            guard parts.count == 2 || parts.count == 3,
+                  parts.allSatisfy({ Double($0) != nil }) else {
+                return nil
+            }
+            let numbers = parts.compactMap { Double($0) }
+            return numbers.count == 3
+                ? numbers[0] * 3600 + numbers[1] * 60 + numbers[2]
+                : numbers[0] * 60 + numbers[1]
+        }
+        if text.contains("分") || text.contains("秒")
+            || text.contains("小时") {
+            var total = 0.0
+            var matched = false
+            for (unit, factor) in [("小时", 3600.0), ("分", 60.0),
+                                   ("秒", 1.0)] {
+                guard let range = text.range(of: unit) else { continue }
+                let before = text[..<range.lowerBound]
+                var digitChars: [Character] = []
+                for ch in before.reversed() {
+                    if ch.isNumber || ch == "." {
+                        digitChars.append(ch)
+                    } else {
+                        break
+                    }
+                }
+                if let number = Double(String(digitChars.reversed())) {
+                    total += number * factor
+                    matched = true
+                }
+            }
+            return matched ? total : nil
+        }
+        return nil
+    }
+
+    private static func bathDateString(_ text: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+            ?? .current
+        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss",
+                       "yyyy-MM-dd'T'HH:mm:ss", "yyyyMMddHHmmss"] {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
+    }
+
+    /// 原始字段值的日志描述：类型 + 原值。长数字按千分位分组，
+    /// 避免被 AppLog 中央脱敏的「13 位以上数字串」规则误隐藏
+    /// （时间字段不是凭据，下次核对必须能看到原值）。
+    private static func rawTimeFieldDescription(_ raw: Any?) -> String {
+        guard let raw else { return "缺失" }
+        if let text = raw as? String {
+            return "字符串\"\(groupedDigits(text))\""
+        }
+        if let number = raw as? NSNumber {
+            let value = number.doubleValue
+            let plain = value == value.rounded()
+                && abs(value) < 1e15
+                ? String(Int64(value)) : String(value)
+            return "数字\(groupedDigits(plain))"
+        }
+        if let dict = raw as? [String: Any] {
+            return "对象(键:\(dict.keys.sorted().joined(separator: ",")))"
+        }
+        if let list = raw as? [Any] {
+            return "数组(\(list.count)项)"
+        }
+        return "其它类型"
+    }
+
+    private static func groupedDigits(_ text: String) -> String {
+        let isAllDigits = !text.isEmpty
+            && text.allSatisfy { $0.isNumber }
+        guard isAllDigits, text.count > 4 else { return text }
+        var result = ""
+        for (index, ch) in text.reversed().enumerated() {
+            if index > 0, index % 3 == 0 { result = "," + result }
+            result = String(ch) + result
+        }
+        return result
     }
 
     // MARK: - 字段解析小工具

@@ -542,31 +542,64 @@ class WanxiaoClient(
 
     /**
      * 从下单响应里解析收银台入口。data/exData/extJson 层级与类型都不定
-     * （对象或字符串化 JSON，extJson 还可能再嵌一层），递归收集候选层，
+     * （对象、数组内对象、字符串化 JSON、URL 编码 JSON、纯 scheme
+     * 字符串，extJson 还可能再嵌一层），递归收集候选层与纯链接叶子，
      * 再按「表单（action+参数）→ 链接 → 表单 HTML」的顺序取。
+     * 实测下单字段（data 的 acccode/sign/total_fee 等、exData 的
+     * extJson/isPrepay/pay_order_no/popupflag）本身不含收银台地址，
+     * 地址只可能藏在 extJson 内层；解析不到时绝不臆造银盛收银台 URL，
+     * 只把脱敏结构摘要写进全量日志供下次真机定位。
      */
     private fun parseRechargeCheckout(res: JSONObject): RechargeCheckout? {
         val layers = mutableListOf<JSONObject>()
-        collectRechargeLayers(res, 0, layers)
+        val urlLeaves = mutableListOf<String>()
+        collectRechargeValue(res, 0, layers, urlLeaves)
+        logRechargeResponseStructure(res, layers)
 
+        val checkout = findRechargeCheckout(layers, urlLeaves)
+        AppLog.log(
+            "充值", "下单响应解析",
+            when (checkout) {
+                is RechargeCheckout.Url ->
+                    "链接(scheme=${checkout.url.substringBefore(':').lowercase()})"
+                is RechargeCheckout.Form ->
+                    "表单(scheme=${checkout.action.substringBefore(':').lowercase()}" +
+                        "，字段=${checkout.fields.map { it.first }.take(16).joinToString(",")})"
+                is RechargeCheckout.Html -> "表单HTML"
+                null -> "未解析到收银台入口"
+            },
+        )
+        return checkout
+    }
+
+    private fun findRechargeCheckout(
+        layers: List<JSONObject>,
+        urlLeaves: List<String>,
+    ): RechargeCheckout? {
         // 1) 结构化表单：同层有 action/url 且带参数集合，
         //    或明确的 action 与表单字段同层平铺。
         for (layer in layers) {
             val explicitAction = firstRechargeString(
                 layer, listOf("action", "formAction", "form_action"),
             )
-            val action = explicitAction.ifEmpty {
+            val actionRaw = explicitAction.ifEmpty {
                 firstRechargeString(layer, rechargeUrlKeys)
             }
-            if (action.isEmpty() || !isRechargeUrl(action)) continue
+            // action 本身也可能是 URL 编码或纯 scheme 形态。
+            val action = extractRechargeUrl(actionRaw) ?: continue
             var fields = rechargeParamKeys.firstNotNullOfOrNull { key ->
                 rechargeFieldsFrom(layer.opt(key)).takeIf { it.isNotEmpty() }
             } ?: emptyList()
             if (fields.isEmpty() && explicitAction.isNotEmpty()) {
-                // 字段与 action 平铺同层（如 extJson 里直接放支付参数）：
-                // 收同层的标量字段，排除 action/method 等元信息。
+                // 字段与 action 平铺同层（如 extJson 里直接放支付参数，
+                // sign 是表单字段之一、照常带上提交，只是不进日志）：
+                // 收同层的标量字段，排除 action/method 与容器/回跳类。
                 val meta = setOf(
                     "action", "formAction", "form_action", "method", "formMethod",
+                    "data", "exData", "extData", "exdata", "body",
+                    "extJson", "ext_json", "wx_return_url", "returnUrl",
+                    "return_url", "callbackUrl", "callback_url", "notifyUrl",
+                    "notify_url", "gateway_icon", "icon", "checkBankNoUrl",
                 )
                 fields = layer.keys().asSequence()
                     .filter { it !in meta }
@@ -590,8 +623,14 @@ class WanxiaoClient(
                 }
             }
         }
-        // 2b) 兜底：键名含 url/link/href/pay 的字符串值（回跳/通知/
-        //     图标类除外），里面有链接或表单就认。
+        // 2b) 纯 scheme/链接字符串形态：extJson/data/exData 本身或
+        //     数组元素就是一整条链接（收集阶段已挑出纯链接叶子，
+        //     混在说明文字里的不算，避免误认回跳地址）。
+        for (leaf in urlLeaves) {
+            extractRechargeUrl(leaf)?.let { return RechargeCheckout.Url(it) }
+        }
+        // 2c) 兜底：键名含 url/link/href/pay 的字符串值（回跳/通知/
+        //     图标类除外），里面有链接就认。
         val nonPayKeys = setOf(
             "wx_return_url", "returnUrl", "return_url", "callbackUrl",
             "callback_url", "notifyUrl", "notify_url", "gateway_icon",
@@ -626,30 +665,268 @@ class WanxiaoClient(
     }
 
     /**
-     * 递归收集可能藏收银台的层：顶层、data、exData/extData、body、
-     * extJson（可再嵌套），以及字符串化 JSON 的值。深度封顶防环。
+     * 递归收集可能藏收银台的层与纯链接叶子，形态全接：对象、数组内
+     * 对象（任意键的数组都展开）、字符串化 JSON、URL 编码 JSON
+     * （可双重编码）、纯 scheme/链接字符串。深度与层数封顶防环防爆。
      */
-    private fun collectRechargeLayers(
-        obj: JSONObject,
+    private fun collectRechargeValue(
+        value: Any?,
         depth: Int,
-        out: MutableList<JSONObject>,
+        layers: MutableList<JSONObject>,
+        urlLeaves: MutableList<String>,
     ) {
-        if (depth > 4 || out.size > 40) return
-        out.add(obj)
-        val nestedKeys = listOf(
-            "data", "exData", "extData", "exdata", "body",
-            "extJson", "ext_json", "extendInfo", "extendedInfo", "payInfo",
-        )
-        for (key in nestedKeys) {
-            asDict(obj.opt(key))?.let { collectRechargeLayers(it, depth + 1, out) }
-        }
-        // 其他字符串化 JSON 值（如 params 里包了一层）也展开一层看看。
-        for (key in obj.keys()) {
-            if (key in nestedKeys) continue
-            val value = obj.opt(key)
-            if (value is String && value.trimStart().startsWith("{")) {
-                asDict(value)?.let { collectRechargeLayers(it, depth + 1, out) }
+        if (depth > 5 || layers.size > 60) return
+        when (value) {
+            is JSONObject -> {
+                if (layers.any { it === value }) return
+                layers.add(value)
+                for (key in value.keys()) {
+                    val child = value.opt(key)
+                    when {
+                        // 容器键：值是什么形态都往下展开。
+                        key in rechargeContainerKeys ->
+                            collectRechargeValue(child, depth + 1, layers, urlLeaves)
+                        // 其他嵌套对象/数组也展开（数组内对象形态）。
+                        child is JSONObject || child is JSONArray ->
+                            collectRechargeValue(child, depth + 1, layers, urlLeaves)
+                        // 字符串化/URL 编码 JSON 值展开；纯链接只在
+                        // 容器键下认（见上），普通字段的链接走键名判定。
+                        child is String && looksLikeRechargeJson(child) ->
+                            collectRechargeValue(child, depth + 1, layers, urlLeaves)
+                    }
+                }
             }
+            is JSONArray -> {
+                for (i in 0 until minOf(value.length(), 20)) {
+                    collectRechargeValue(value.opt(i), depth + 1, layers, urlLeaves)
+                }
+            }
+            is String -> {
+                val text = value.trim()
+                if (text.isEmpty()) return
+                // 纯链接/scheme 字符串：整串就是链接才算叶子。
+                if (isWholeRechargeUrl(text)) {
+                    if (text !in urlLeaves) urlLeaves.add(text)
+                    return
+                }
+                parseRechargeJsonText(text)?.let { parsed ->
+                    collectRechargeValue(parsed, depth + 1, layers, urlLeaves)
+                    return
+                }
+                // URL 编码 JSON（%7B...%7D）：解码后可能是 JSON，
+                // 也可能是纯链接；双重编码再解一轮。
+                var decoded = text
+                repeat(2) {
+                    if (!decoded.contains('%')) return@repeat
+                    val next = try {
+                        java.net.URLDecoder.decode(decoded, "UTF-8").trim()
+                    } catch (e: Exception) {
+                        return
+                    }
+                    if (next == decoded) return@repeat
+                    decoded = next
+                    if (isWholeRechargeUrl(decoded)) {
+                        if (decoded !in urlLeaves) urlLeaves.add(decoded)
+                        return
+                    }
+                    parseRechargeJsonText(decoded)?.let { parsed ->
+                        collectRechargeValue(parsed, depth + 1, layers, urlLeaves)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // 可能藏收银台的容器键（值可为对象/数组/字符串化或编码 JSON/纯链接）。
+    private val rechargeContainerKeys = setOf(
+        "data", "exData", "extData", "exdata", "body",
+        "extJson", "ext_json", "extendInfo", "extendedInfo",
+        "payInfo", "payData", "result", "info",
+    )
+
+    /** 字符串是否像 JSON（原文或 URL 编码形态），决定要不要展开。 */
+    private fun looksLikeRechargeJson(text: String): Boolean {
+        val trimmed = text.trimStart()
+        return trimmed.startsWith("{") || trimmed.startsWith("[") ||
+            trimmed.startsWith("%7B", ignoreCase = true) ||
+            trimmed.startsWith("%5B", ignoreCase = true)
+    }
+
+    /** 解析 JSON 对象/数组文本；不是 JSON 返回 null。 */
+    private fun parseRechargeJsonText(text: String): Any? {
+        val trimmed = text.trim()
+        return try {
+            when {
+                trimmed.startsWith("{") -> JSONObject(trimmed)
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 整串就是一条收银台链接（纯 scheme 形态），而非混在文字里。 */
+    private fun isWholeRechargeUrl(text: String): Boolean =
+        isRechargeUrl(text.trim())
+
+    /**
+     * 下单响应结构摘要进全量日志（脱敏）：只记字段名、值形态与长度，
+     * sign 等敏感值只记长度不记全文，订单号/账号类标识不记值；
+     * 仅 gateway_type/ver/isPrepay/popupflag 这类枚举/布尔记值。
+     * 分条记，避免单行超长被日志截断丢掉 extJson 结构。
+     */
+    private fun logRechargeResponseStructure(
+        res: JSONObject,
+        layers: List<JSONObject>,
+    ) {
+        val dataLayer = rechargeChildLayer(res, "data")
+        val exDataLayer = layers.firstNotNullOfOrNull { layer ->
+            rechargeChildLayer(layer, "exData")
+                ?: rechargeChildLayer(layer, "extData")
+        }
+        // 分条记：单行超 300 字会被日志截断，字段清单不能丢尾。
+        AppLog.log(
+            "充值", "下单响应结构",
+            "顶层字段=${rechargeFieldSummary(res)}" +
+                " data=" + (dataLayer?.let { "字段=${rechargeFieldSummary(it)}" }
+                    ?: rechargeValueShape(res.opt("data"))),
+        )
+        val exDataRaw = layers.firstNotNullOfOrNull { layer ->
+            when {
+                layer.has("exData") -> layer.opt("exData")
+                layer.has("extData") -> layer.opt("extData")
+                else -> null
+            }
+        }
+        AppLog.log(
+            "充值", "下单响应 exData 结构",
+            exDataLayer?.let { "字段=${rechargeFieldSummary(it)}" }
+                ?: exDataRaw?.let { rechargeValueShape(it) }
+                ?: "未找到",
+        )
+        val extJson = layers.firstNotNullOfOrNull { layer ->
+            when {
+                layer.has("extJson") -> layer.opt("extJson")
+                layer.has("ext_json") -> layer.opt("ext_json")
+                else -> null
+            }
+        }
+        AppLog.log(
+            "充值", "下单响应 extJson 结构",
+            if (extJson == null) "缺失" else rechargeExtJsonSummary(extJson),
+        )
+    }
+
+    /** 某层下指定键展开出的对象层（对象/字符串化/编码 JSON/数组首对象）。 */
+    private fun rechargeChildLayer(
+        parent: JSONObject,
+        key: String,
+    ): JSONObject? {
+        val child = parent.opt(key) ?: return null
+        if (child is JSONObject) return child
+        // 展开形态已在 layers 里：按字段集合找不回原对象，重新解析一份。
+        val parsed = when (child) {
+            is String -> parseRechargeJsonText(child)
+                ?: try {
+                    parseRechargeJsonText(
+                        java.net.URLDecoder.decode(child, "UTF-8"),
+                    )
+                } catch (e: Exception) {
+                    null
+                }
+            else -> child
+        }
+        return when (parsed) {
+            is JSONObject -> parsed
+            is JSONArray -> parsed.optJSONObject(0)
+            else -> null
+        }
+    }
+
+    /** 字段名清单 + 形态标注（敏感值只记长度，枚举/布尔才记值）。 */
+    private fun rechargeFieldSummary(obj: JSONObject): String {
+        val safeValueKeys = setOf("gateway_type", "ver", "isPrepay", "popupflag")
+        val parts = obj.keys().asSequence().take(24).map { key ->
+            val value = obj.opt(key)
+            when {
+                key in safeValueKeys ->
+                    "$key=${asString(value).take(16)}"
+                value is JSONObject -> "$key:对象"
+                value is JSONArray -> "$key:数组${value.length()}"
+                value is String -> "$key:串${value.length}"
+                value is Number -> "$key:数"
+                value is Boolean -> "$key:布尔"
+                else -> "$key:空"
+            }
+        }.toList()
+        val joined = parts.joinToString(",")
+        return if (joined.length > 220) joined.take(220) + "…" else joined
+    }
+
+    /** 单个值的形态描述（不含值本身，纯链接只报 scheme 名）。 */
+    private fun rechargeValueShape(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "缺失"
+        is JSONObject -> "对象字段=${rechargeFieldSummary(value)}"
+        is JSONArray -> "数组(长=${value.length()})" +
+            (value.optJSONObject(0)?.let {
+                "首项字段=${rechargeFieldSummary(it)}"
+            } ?: "")
+        is String -> rechargeStringShape(value)
+        is Number -> "数字"
+        is Boolean -> "布尔"
+        else -> value.javaClass.simpleName
+    }
+
+    /** extJson 的结构摘要：形态 + 内层字段名（不记任何字段值）。 */
+    private fun rechargeExtJsonSummary(extJson: Any): String {
+        if (extJson is JSONObject || extJson is JSONArray) {
+            return rechargeValueShape(extJson)
+        }
+        if (extJson !is String) return rechargeValueShape(extJson)
+        val text = extJson.trim()
+        val parsed = parseRechargeJsonText(text)
+        if (parsed != null) return "字符串化JSON " + rechargeValueShape(parsed)
+        var decoded = text
+        repeat(2) {
+            if (!decoded.contains('%')) return@repeat
+            val next = try {
+                java.net.URLDecoder.decode(decoded, "UTF-8").trim()
+            } catch (e: Exception) {
+                return rechargeStringShape(text)
+            }
+            if (next == decoded) return@repeat
+            decoded = next
+            val decodedParsed = parseRechargeJsonText(decoded)
+            if (decodedParsed != null) {
+                return "URL编码JSON " + rechargeValueShape(decodedParsed)
+            }
+            if (isWholeRechargeUrl(decoded)) {
+                return "URL编码纯链接(scheme=" +
+                    decoded.substringBefore(':').lowercase() + ")"
+            }
+        }
+        return rechargeStringShape(text)
+    }
+
+    /** 字符串形态分类（只报形态与长度，不报内容）。 */
+    private fun rechargeStringShape(text: String): String {
+        val trimmed = text.trim()
+        return when {
+            trimmed.isEmpty() -> "空字符串"
+            isWholeRechargeUrl(trimmed) ->
+                "纯链接(scheme=${trimmed.substringBefore(':').lowercase()}" +
+                    "，长=${trimmed.length})"
+            trimmed.contains("<form", ignoreCase = true) ->
+                "表单HTML(长=${trimmed.length})"
+            // k=v&k=v 参数串（如支付订单串）：只报参数名，不报值。
+            trimmed.contains('=') && trimmed.contains('&') -> {
+                val names = trimmed.split('&').take(16)
+                    .map { it.substringBefore('=').take(32) }
+                "参数串(参数=${names.joinToString(",")}，长=${trimmed.length})"
+            }
+            else -> "普通文本(长=${trimmed.length})"
         }
     }
 
@@ -658,7 +935,10 @@ class WanxiaoClient(
             asString(obj.opt(it)).trim().takeIf { v -> v.isNotEmpty() }
         } ?: ""
 
-    /** 表单参数集合的三种形态：对象、字符串化 JSON、[{name/key, value}] 数组。 */
+    /**
+     * 表单参数集合的形态：对象、字符串化/URL 编码 JSON、
+     * [{name/key, value}] 数组、[[name, value]] 数组、["name=value"] 数组。
+     */
     private fun rechargeFieldsFrom(value: Any?): List<Pair<String, String>> {
         asDict(value)?.let { dict ->
             return dict.keys().asSequence()
@@ -666,11 +946,48 @@ class WanxiaoClient(
                 .filter { it.second.isNotEmpty() }
                 .toList()
         }
+        if (value is String) {
+            val decoded = try {
+                java.net.URLDecoder.decode(value, "UTF-8")
+            } catch (e: Exception) {
+                value
+            }
+            parseRechargeJsonText(decoded)?.let { return rechargeFieldsFrom(it) }
+            return emptyList()
+        }
         val array = value as? JSONArray ?: return emptyList()
-        return array.mapObjects { item ->
-            val name = firstRechargeString(item, listOf("name", "key", "field"))
-            name to asString(item.opt("value"))
-        }.filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+        val fields = mutableListOf<Pair<String, String>>()
+        for (i in 0 until array.length()) {
+            when (val item = array.opt(i)) {
+                is JSONObject -> {
+                    val name = firstRechargeString(
+                        item, listOf("name", "key", "field"),
+                    )
+                    val fieldValue = asString(item.opt("value"))
+                    if (name.isNotEmpty() && fieldValue.isNotEmpty()) {
+                        fields.add(name to fieldValue)
+                    }
+                }
+                is JSONArray -> {
+                    val name = asString(item.opt(0))
+                    val fieldValue = asString(item.opt(1))
+                    if (name.isNotEmpty() && fieldValue.isNotEmpty()) {
+                        fields.add(name to fieldValue)
+                    }
+                }
+                is String -> {
+                    val eq = item.indexOf('=')
+                    if (eq > 0) {
+                        val name = item.substring(0, eq).trim()
+                        val fieldValue = item.substring(eq + 1)
+                        if (name.isNotEmpty() && fieldValue.isNotEmpty()) {
+                            fields.add(name to fieldValue)
+                        }
+                    }
+                }
+            }
+        }
+        return fields
     }
 
     /** 收银台链接形态：http(s) 或支付类外部 scheme；相对路径/纯文本不算。 */
@@ -681,7 +998,10 @@ class WanxiaoClient(
         return lower.startsWith("https://") || lower.startsWith("http://") ||
             lower.startsWith("alipays://") || lower.startsWith("alipay://") ||
             lower.startsWith("weixin://") || lower.startsWith("wxpay://") ||
-            lower.startsWith("intent://")
+            lower.startsWith("intent://") ||
+            // 纯 scheme 无双斜杠形态（alipays:platformapi/... 等）。
+            lower.startsWith("alipays:") || lower.startsWith("alipay:") ||
+            lower.startsWith("weixin:") || lower.startsWith("wxpay:")
     }
 
     /**
@@ -698,7 +1018,10 @@ class WanxiaoClient(
             text
         }
         if (decoded != text && isRechargeUrl(decoded)) return decoded
-        for (scheme in listOf("https://", "http://", "alipays://", "alipay://")) {
+        for (scheme in listOf(
+            "https://", "http://", "alipays://", "alipay://",
+            "weixin://", "wxpay://",
+        )) {
             val index = text.lowercase().indexOf(scheme)
             if (index < 0) continue
             val tail = text.substring(index)

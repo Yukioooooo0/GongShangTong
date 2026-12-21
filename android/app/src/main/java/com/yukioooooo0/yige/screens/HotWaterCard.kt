@@ -653,7 +653,10 @@ private fun UsingView(
 
 private val ColorWhite = androidx.compose.ui.graphics.Color.White
 
-/** 每秒刷新的已用秒数（使用中计时）。 */
+/** 已用时长显示上限 24 小时（秒）：上游起点异常时钳制，不显示几十万小时。 */
+internal const val MAX_ELAPSED_SECONDS = 24L * 60 * 60
+
+/** 每秒刷新的已用秒数（使用中计时，热水与蓝牙洗浴共用）。 */
 @Composable
 internal fun rememberElapsedSeconds(startedAtMillis: Long): Long {
     var now by remember(startedAtMillis) { mutableLongStateOf(System.currentTimeMillis()) }
@@ -663,11 +666,16 @@ internal fun rememberElapsedSeconds(startedAtMillis: Long): Long {
             delay(1000)
         }
     }
-    return ((now - startedAtMillis) / 1000).coerceAtLeast(0)
+    // 起点缺失（0）或在未来时按 0 显示，不拿当前 Unix 时间冒充已用时长；
+    // 起点异常久远时钳制到 24 小时上限。
+    if (startedAtMillis <= 0 || startedAtMillis > now) return 0L
+    return ((now - startedAtMillis) / 1000).coerceIn(0, MAX_ELAPSED_SECONDS)
 }
 
-internal fun elapsedText(seconds: Long): String =
-    "%02d:%02d".format(seconds / 60, seconds % 60)
+internal fun elapsedText(seconds: Long): String {
+    val safe = seconds.coerceIn(0, MAX_ELAPSED_SECONDS)
+    return "%02d:%02d".format(safe / 60, safe % 60)
+}
 
 private fun startTimeText(session: HotWaterSession): String {
     // 服务端 startOpdt 形如 "2026-12-21 03:10:00"，只显示时分。
