@@ -4,21 +4,19 @@
     "versionName": "1.2.1",
     "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
     "apkUrls": [
-      "https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
       "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
       "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk"
     ],
-    "notes": "更新检查加多源备用通道：GitHub 连不上时自动切镜像线路，下载失败自动换源重试。"
+    "notes": "更新检查加多源备用通道，GitHub 连不上自动切镜像；完美校园登录失效时自动回到未登录状态并提示重新登录。"
   },
   "ios": {
     "version": "1.2.1",
     "build": 4,
     "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
     "ipaUrls": [
-      "https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
       "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
       "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa"
     ],
-    "notes": "更新检查加多源备用通道：GitHub 连不上时自动切镜像线路，下载链接打开前先探测可用源。"
+    "notes": "更新检查加多源备用通道，GitHub 连不上自动切镜像；完美校园登录失效时自动回到未登录状态并提示重新登录。"
   }
 }
