@@ -920,7 +920,7 @@ final class WanxiaoClient {
                     return nil
                 }
                 let key = String(part[..<equal])
-                let value = String(part[part.index(after: equal)...])
+                let value = String(part.dropFirst(key.count + 1))
                 guard !key.isEmpty else { return nil }
                 return (key.removingPercentEncoding ?? key,
                         value.removingPercentEncoding ?? value)
