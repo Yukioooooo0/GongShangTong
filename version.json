@@ -1,14 +1,24 @@
 {
   "android": {
-    "versionCode": 3,
-    "versionName": "1.2.0",
-    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.0/app-debug.apk",
-    "notes": "饮用水卡去掉消费记录明细；热水终端码改六格输入、自动保存、输满收键盘；首页请假条只显示 7 天内已通过未到期的申请。"
+    "versionCode": 4,
+    "versionName": "1.2.1",
+    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
+    "apkUrls": [
+      "https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/app-debug.apk"
+    ],
+    "notes": "更新检查加多源备用通道：GitHub 连不上时自动切镜像线路，下载失败自动换源重试。"
   },
   "ios": {
-    "version": "1.2.0",
-    "build": 3,
-    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.0/Yige-unsigned.ipa",
-    "notes": "饮用水卡去掉消费记录明细；热水终端码改六格输入、自动保存、输满收键盘；首页请假条只显示 7 天内已通过未到期的申请。"
+    "version": "1.2.1",
+    "build": 4,
+    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
+    "ipaUrls": [
+      "https://gh.llkk.cc/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.2.1/Yige-unsigned.ipa"
+    ],
+    "notes": "更新检查加多源备用通道：GitHub 连不上时自动切镜像线路，下载链接打开前先探测可用源。"
   }
 }
