@@ -118,26 +118,48 @@ object UpdateChecker {
     suspend fun check(context: Context, manual: Boolean): UpdateCheckResult {
         val prefs = prefs(context)
         val now = System.currentTimeMillis()
+        val mode = if (manual) "手动检查更新" else "启动检查更新"
         if (!manual) {
             val last = prefs.getLong(KEY_LAST_CHECK_AT, 0L)
             if (last > 0 && now - last < SILENT_INTERVAL_MS) {
+                AppLog.log("更新", mode, "跳过：距上次检查不足一天")
                 return UpdateCheckResult.Skipped
             }
         }
         prefs.edit().putLong(KEY_LAST_CHECK_AT, now).apply()
         return try {
             val info = fetchLatest()
-            val (currentCode, _) = currentVersion(context)
+            val (currentCode, currentName) = currentVersion(context)
             val skippedCode = prefs.getLong(KEY_SKIPPED_VERSION_CODE, 0L)
             when {
-                info.versionCode <= currentCode -> UpdateCheckResult.UpToDate
+                info.versionCode <= currentCode -> {
+                    AppLog.success(
+                        "更新", mode,
+                        "已是最新（当前 $currentName，结果码=${info.versionCode}）",
+                    )
+                    UpdateCheckResult.UpToDate
+                }
                 // 静默检查不提醒已跳过的版本；手动检查照常弹窗。
-                !manual && info.versionCode <= skippedCode -> UpdateCheckResult.Skipped
-                else -> UpdateCheckResult.Available(info)
+                !manual && info.versionCode <= skippedCode -> {
+                    AppLog.log(
+                        "更新", mode,
+                        "发现新版 ${info.versionName}，已跳过此版本不提醒",
+                    )
+                    UpdateCheckResult.Skipped
+                }
+                else -> {
+                    AppLog.success(
+                        "更新", mode,
+                        "发现新版 ${info.versionName}（当前 $currentName）",
+                    )
+                    UpdateCheckResult.Available(info)
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // 失败细节多为英文网络错误，只记中文摘要（不记更新源链接）。
+            AppLog.failure("更新", mode, e)
             UpdateCheckResult.Failed
         }
     }
@@ -220,6 +242,10 @@ object UpdateChecker {
         // 清掉旧版本残留，避免缓存越积越大。
         dir.listFiles()?.forEach { if (it != target && it != part) it.delete() }
 
+        AppLog.log(
+            "更新", "下载更新包",
+            "开始：版本 ${info.versionName}，共 ${info.apkUrls.size} 条线路",
+        )
         var downloaded = false
         for ((index, url) in info.apkUrls.withIndex()) {
             if (index > 0) {
@@ -231,13 +257,20 @@ object UpdateChecker {
                 downloaded = true
                 break
             } catch (e: CancellationException) {
+                AppLog.log("更新", "下载更新包", "已取消")
                 part.delete()
                 throw e
             } catch (e: Exception) {
+                AppLog.failure(
+                    "更新",
+                    "下载更新包（线路 ${index + 1}/${info.apkUrls.size}）",
+                    e,
+                )
                 part.delete()
             }
         }
         if (!downloaded) {
+            AppLog.log("更新", "下载更新包", "失败：全部线路均失败")
             throw AppException("下载失败，请检查网络后重试")
         }
 
@@ -248,9 +281,11 @@ object UpdateChecker {
             false
         }
         if (!magicOk || !part.renameTo(target)) {
+            AppLog.log("更新", "下载更新包", "失败：安装包校验未通过")
             part.delete()
             throw AppException("下载失败，请检查网络后重试")
         }
+        AppLog.success("更新", "下载更新包", "版本 ${info.versionName}")
         return target
     }
 

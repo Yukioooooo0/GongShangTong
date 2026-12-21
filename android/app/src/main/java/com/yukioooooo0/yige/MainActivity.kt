@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.yukioooooo0.yige.data.AppLog
 import com.yukioooooo0.yige.data.AppState
 import com.yukioooooo0.yige.data.SecureStore
 import com.yukioooooo0.yige.screens.AccountSheet
@@ -59,6 +60,7 @@ import com.yukioooooo0.yige.ui.YigeTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.init(this)
         SecureStore.init(this)
         ThemeStore.init(this)
         enableEdgeToEdge()

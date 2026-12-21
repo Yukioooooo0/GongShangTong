@@ -274,16 +274,19 @@ class LeaveRefreshWorker(
         if (!LeaveNotifier.reminderEnabled(applicationContext)) return Result.success()
         // Worker 可能在没有 MainActivity 的进程里跑，加密存储需先初始化。
         SecureStore.init(applicationContext)
+        AppLog.init(applicationContext)
         val credential = SecureStore.loadLeaveCredential() ?: return Result.success()
         return try {
             val client = LeaveClient()
             val student = client.studentInfo(credential)
             val records = client.list(credential, student.xqId)
             LeaveNotifier.process(applicationContext, records)
+            AppLog.success("请假", "后台刷新请假列表", "共 ${records.size} 条")
             Result.success()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            AppLog.failure("请假", "后台刷新请假列表", e)
             Result.success() // 失败静默
         }
     }

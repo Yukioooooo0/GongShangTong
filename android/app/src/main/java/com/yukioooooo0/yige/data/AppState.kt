@@ -107,12 +107,14 @@ class AppState(private val appContext: Context) {
         bleBath.reset()
         prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
         errorMessage = "登录已失效，请重新登录"
+        AppLog.log("完美校园", "登录失效", "已落到未登录状态")
     }
 
     private val prefs get() =
         appContext.getSharedPreferences("yige-state", Context.MODE_PRIVATE)
 
     fun onLoggedIn(acc: Account) {
+        AppLog.success("完美校园", "短信登录")
         rechargeFieldsAttempted = false
         bleBath.reset()
         account = acc
@@ -132,10 +134,9 @@ class AppState(private val appContext: Context) {
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
         bleBath.reset()
-        // 主动退出登录连带清掉洗浴诊断日志（含终端码/余额）；
-        // 登录失效不走这里，日志保留供排查后复制。
-        bleBath.clearDiagnosticLog()
+        // 全量日志由用户开关控制，不随退出登录清除（账号页可手动清空）。
         prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
+        AppLog.log("完美校园", "退出登录")
     }
 
     // ---- 热水 ----
@@ -170,13 +171,17 @@ class AppState(private val appContext: Context) {
                 val ctx = ensureWaterContext()
                 hotWaterInfo = hotWaterClient().hotWaterInfo(ctx)
                 hotWaterError = null
+                AppLog.success("热水", "加载热水信息")
             } catch (e: Exception) {
                 if (e.userFacingMessage() == null) return@launch
+                AppLog.failure("热水", "加载热水信息（重新进入后重试）", e)
                 try {
                     val ctx = ensureWaterContext(force = true)
                     hotWaterInfo = hotWaterClient().hotWaterInfo(ctx)
                     hotWaterError = null
+                    AppLog.success("热水", "加载热水信息（重试）")
                 } catch (retry: Exception) {
+                    AppLog.failure("热水", "加载热水信息（重试）", retry)
                     hotWaterError = retry.userFacingMessage()
                 }
             } finally {
@@ -204,7 +209,10 @@ class AppState(private val appContext: Context) {
     suspend fun openHotWater(termcode: String?, qrContent: String?) {
         if (isHotWaterBusy || hotWaterSession != null) return
         val limit = hotWaterInfo?.limit
-        if (limit == null || !limit.isSet) throw AppException("请先设置热水单次限额")
+        if (limit == null || !limit.isSet) {
+            AppLog.log("热水", "开阀", "失败：未设置单次限额")
+            throw AppException("请先设置热水单次限额")
+        }
         isHotWaterBusy = true
         try {
             val ctx = ensureWaterContext()
@@ -213,6 +221,13 @@ class AppState(private val appContext: Context) {
             hotWaterError = null
             persistHotWaterSession()
             startHotWaterPolling()
+            AppLog.success(
+                "热水", "开阀",
+                if (termcode != null) "终端码方式" else "扫码方式",
+            )
+        } catch (e: Exception) {
+            AppLog.failure("热水", "开阀", e)
+            throw e
         } finally {
             isHotWaterBusy = false
         }
@@ -221,18 +236,25 @@ class AppState(private val appContext: Context) {
     private fun startHotWaterPolling() {
         hotWaterPollJob?.cancel()
         hotWaterPollJob = scope.launch {
+            var pollFailures = 0
             while (true) {
                 delay(5_000)
                 val session = hotWaterSession ?: return@launch
                 try {
                     val ctx = ensureWaterContext()
                     val status = hotWaterClient().pollHotWaterValve(ctx, session)
+                    pollFailures = 0
                     if (!status.isRunning) {
                         finishHotWater("用水已结束，扣费稍后在消费明细中查询")
                         return@launch
                     }
                 } catch (e: Exception) {
                     if (e.userFacingMessage() == null) return@launch
+                    // 轮询每 5 秒一轮，只记连续失败的第一次，防刷屏。
+                    pollFailures += 1
+                    if (pollFailures == 1) {
+                        AppLog.failure("热水", "用水状态轮询", e)
+                    }
                     waterContext = null // 下轮重新 entrance
                 }
             }
@@ -240,6 +262,7 @@ class AppState(private val appContext: Context) {
     }
 
     private fun finishHotWater(notice: String) {
+        AppLog.log("热水", "用水结束", notice)
         hotWaterPollJob?.cancel(); hotWaterPollJob = null
         hotWaterSession = null
         hotWaterNotice = notice
@@ -254,7 +277,11 @@ class AppState(private val appContext: Context) {
         try {
             val ctx = ensureWaterContext()
             hotWaterClient().closeHotWaterValve(ctx, session)
+            AppLog.success("热水", "关阀")
             finishHotWater("关阀成功，您的用水信息请稍后在消费明细中查询")
+        } catch (e: Exception) {
+            AppLog.failure("热水", "关阀", e)
+            throw e
         } finally {
             isHotWaterBusy = false
         }
@@ -267,6 +294,10 @@ class AppState(private val appContext: Context) {
             val ctx = ensureWaterContext()
             hotWaterClient().saveHotWaterLimit(ctx, limit)
             hotWaterInfo = hotWaterClient().hotWaterInfo(ctx)
+            AppLog.success("热水", "保存单次限额")
+        } catch (e: Exception) {
+            AppLog.failure("热水", "保存单次限额", e)
+            throw e
         } finally {
             isHotWaterBusy = false
         }
@@ -288,23 +319,29 @@ class AppState(private val appContext: Context) {
             loadAll(acc)
         } catch (e: Exception) {
             if (e.userFacingMessage() == null) return
+            AppLog.failure("完美校园", "刷新", e)
             var reloginExpired = false
             val relogged = try {
                 WanxiaoClient(null, null).relogin(acc)
             } catch (re: WanxiaoAuthExpiredException) {
+                AppLog.failure("完美校园", "静默重登", re)
                 reloginExpired = true
                 null
             } catch (re: Exception) {
+                AppLog.failure("完美校园", "静默重登", re)
                 null
             }
             if (relogged != null) {
+                AppLog.success("完美校园", "静默重登")
                 account = relogged
                 SecureStore.saveAccount(relogged)
                 try {
                     loadAll(relogged)
                     errorMessage = null
+                    AppLog.success("完美校园", "刷新（重登后）")
                     return
                 } catch (retry: Exception) {
+                    AppLog.failure("完美校园", "刷新（重登后）", retry)
                     if (retry is WanxiaoAuthExpiredException) {
                         markSessionExpired()
                     } else {
@@ -342,9 +379,11 @@ class AppState(private val appContext: Context) {
         val relogged = try {
             WanxiaoClient(null, null).relogin(acc)
         } catch (e: WanxiaoAuthExpiredException) {
+            AppLog.failure("充值", "静默重登补充字段", e)
             markSessionExpired()
             throw e
         }
+        AppLog.success("充值", "静默重登补充字段")
         // 重登成功（哪怕字段仍补不到）就不再反复重登换会话。
         rechargeFieldsAttempted = true
         account = relogged
@@ -363,13 +402,16 @@ class AppState(private val appContext: Context) {
         try {
             return operation(acc)
         } catch (e: WanxiaoAuthExpiredException) {
+            AppLog.log("充值", "登录失效", "静默重登后重试一次")
             val fresh = account ?: throw e
             val relogged = try {
                 WanxiaoClient(null, null).relogin(fresh)
             } catch (re: WanxiaoAuthExpiredException) {
+                AppLog.failure("充值", "静默重登", re)
                 markSessionExpired()
                 throw re
             }
+            AppLog.success("充值", "静默重登")
             account = relogged
             SecureStore.saveAccount(relogged)
             return operation(relogged)
@@ -377,17 +419,29 @@ class AppState(private val appContext: Context) {
     }
 
     /** 查银盛 H5 充值渠道（渠道名接口原样）。失败抛中文异常。 */
-    suspend fun rechargeGateway(): RechargeGateway = withRechargeRetry { acc ->
-        WanxiaoClient(acc.session, acc.key).fetchRechargeGateway(acc)
+    suspend fun rechargeGateway(): RechargeGateway = try {
+        withRechargeRetry { acc ->
+            WanxiaoClient(acc.session, acc.key).fetchRechargeGateway(acc)
+        }.also { AppLog.success("充值", "查询充值渠道") }
+    } catch (e: Exception) {
+        AppLog.failure("充值", "查询充值渠道", e)
+        throw e
     }
 
     /** 创建充值订单，返回收银台入口。失败抛中文异常。 */
     suspend fun createRechargeOrder(
         gateway: RechargeGateway,
         amountText: String,
-    ): RechargeCheckout = withRechargeRetry { acc ->
-        WanxiaoClient(acc.session, acc.key)
-            .createRechargeOrder(acc, gateway, amountText)
+    ): RechargeCheckout = try {
+        withRechargeRetry { acc ->
+            WanxiaoClient(acc.session, acc.key)
+                .createRechargeOrder(acc, gateway, amountText)
+        }.also {
+            AppLog.success("充值", "创建充值订单", "金额 $amountText 元")
+        }
+    } catch (e: Exception) {
+        AppLog.failure("充值", "创建充值订单", e)
+        throw e
     }
 
     /**
@@ -399,19 +453,30 @@ class AppState(private val appContext: Context) {
         if (acc == null || !isLoggedIn) throw AppException("请先登录完美校园")
         try {
             return queryAndStoreBalance(acc)
+                .also { AppLog.success("充值", "刷新余额核对到账") }
         } catch (e: Exception) {
             if (e.userFacingMessage() == null) throw e
+            AppLog.failure("充值", "刷新余额核对到账（将重登重试）", e)
             val relogged = try {
                 WanxiaoClient(null, null).relogin(acc)
             } catch (re: WanxiaoAuthExpiredException) {
+                AppLog.failure("充值", "静默重登", re)
                 markSessionExpired()
                 throw re
             } catch (re: Exception) {
+                AppLog.failure("充值", "静默重登", re)
                 throw e
             }
+            AppLog.success("充值", "静默重登")
             account = relogged
             SecureStore.saveAccount(relogged)
-            return queryAndStoreBalance(relogged)
+            return try {
+                queryAndStoreBalance(relogged)
+                    .also { AppLog.success("充值", "刷新余额核对到账（重试）") }
+            } catch (retry: Exception) {
+                AppLog.failure("充值", "刷新余额核对到账（重试）", retry)
+                throw retry
+            }
         }
     }
 
@@ -430,7 +495,13 @@ class AppState(private val appContext: Context) {
 
     private suspend fun loadAll(acc: Account) {
         val client = WanxiaoClient(acc.session, acc.key)
-        val (bal, outid) = client.queryBalance(acc)
+        val (bal, outid) = try {
+            client.queryBalance(acc)
+        } catch (e: Exception) {
+            AppLog.failure("完美校园", "查询校园卡余额", e)
+            throw e
+        }
+        AppLog.success("完美校园", "查询校园卡余额")
         balance = bal
         if (outid.isNotEmpty() && account != null) {
             val updated = account!!.copy(outid = outid)
@@ -438,10 +509,18 @@ class AppState(private val appContext: Context) {
             SecureStore.saveAccount(updated)
         }
         var firstError: Exception? = null
-        try { elec = client.fetchElec(acc) }
-        catch (e: Exception) { if (e.userFacingMessage() != null) firstError = e }
-        try { drinkingWater = client.fetchDrinkingWater(acc) }
-        catch (e: Exception) {
+        try {
+            elec = client.fetchElec(acc)
+            AppLog.success("完美校园", "查询宿舍水电")
+        } catch (e: Exception) {
+            AppLog.failure("完美校园", "查询宿舍水电", e)
+            if (e.userFacingMessage() != null) firstError = e
+        }
+        try {
+            drinkingWater = client.fetchDrinkingWater(acc)
+            AppLog.success("完美校园", "查询饮用水")
+        } catch (e: Exception) {
+            AppLog.failure("完美校园", "查询饮用水", e)
             if (e.userFacingMessage() != null && firstError == null) firstError = e
         }
         if (firstError != null) throw firstError
@@ -485,13 +564,21 @@ class AppState(private val appContext: Context) {
             leaveStudent = student
             leaveRecords = leaveClient.list(credential, student.xqId)
             leaveError = null
+            AppLog.success(
+                "请假", "刷新请假列表", "共 ${leaveRecords.size} 条",
+            )
             try {
                 eliminateRecords = leaveClient.eliminateList(credential, student.xqId)
+                AppLog.success(
+                    "请假", "刷新销假列表", "共 ${eliminateRecords.size} 条",
+                )
             } catch (e: Exception) {
                 // 销假列表失败不拖垮请假页
+                AppLog.failure("请假", "刷新销假列表", e)
             }
             LeaveNotifier.process(appContext, leaveRecords)
         } catch (e: Exception) {
+            AppLog.failure("请假", "刷新请假列表", e)
             leaveError = e.userFacingMessage()
         } finally {
             isLoadingLeave = false
@@ -501,11 +588,20 @@ class AppState(private val appContext: Context) {
     private fun credentialOrThrow(): LeaveCredential =
         SecureStore.loadLeaveCredential() ?: throw AppException("还没有添加请假账号")
 
+    /** 请假操作统一记日志：成功/失败各一条，不记学号/手机号/请假事由。 */
+    private suspend fun <T> loggedLeave(action: String, block: suspend () -> T): T =
+        try {
+            block().also { AppLog.success("请假", action) }
+        } catch (e: Exception) {
+            AppLog.failure("请假", action, e)
+            throw e
+        }
+
     suspend fun leaveDetail(id: String): LeaveDetail =
-        leaveClient.detail(credentialOrThrow(), id)
+        loggedLeave("查询请假详情") { leaveClient.detail(credentialOrThrow(), id) }
 
     suspend fun submitLeave(submission: LeaveSubmission) {
-        leaveClient.submit(credentialOrThrow(), submission)
+        loggedLeave("提交请假") { leaveClient.submit(credentialOrThrow(), submission) }
         refreshLeave()
         leaveRefreshJob?.join()
         if (LeaveNotifier.reminderEnabled(appContext)) {
@@ -515,28 +611,35 @@ class AppState(private val appContext: Context) {
     }
 
     suspend fun revokeLeave(id: String) {
-        leaveClient.revoke(credentialOrThrow(), id)
+        loggedLeave("撤销请假") { leaveClient.revoke(credentialOrThrow(), id) }
         refreshLeave()
     }
 
-    suspend fun eliminateDetail(id: String, waiting: Boolean): EliminateDetail {
-        val credential = credentialOrThrow()
-        return if (waiting) leaveClient.eliminateWaitingDetail(credential, id)
-        else leaveClient.eliminateDetail(credential, id)
-    }
+    suspend fun eliminateDetail(id: String, waiting: Boolean): EliminateDetail =
+        loggedLeave("查询销假详情") {
+            val credential = credentialOrThrow()
+            if (waiting) leaveClient.eliminateWaitingDetail(credential, id)
+            else leaveClient.eliminateDetail(credential, id)
+        }
 
     suspend fun submitEliminate(qjid: String) {
-        leaveClient.submitEliminate(credentialOrThrow(), qjid)
+        loggedLeave("提交销假") {
+            leaveClient.submitEliminate(credentialOrThrow(), qjid)
+        }
         refreshLeave()
     }
 
     suspend fun revokeEliminate(xjid: String) {
-        leaveClient.revokeEliminate(credentialOrThrow(), xjid)
+        loggedLeave("撤销销假") {
+            leaveClient.revokeEliminate(credentialOrThrow(), xjid)
+        }
         refreshLeave()
     }
 
     suspend fun resubmitEliminate(xjid: String, qjid: String) {
-        leaveClient.resubmitEliminate(credentialOrThrow(), xjid, qjid)
+        loggedLeave("重新提交销假") {
+            leaveClient.resubmitEliminate(credentialOrThrow(), xjid, qjid)
+        }
         refreshLeave()
     }
 

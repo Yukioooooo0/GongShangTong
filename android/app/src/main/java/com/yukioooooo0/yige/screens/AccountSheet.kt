@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -33,12 +35,15 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,8 +53,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -57,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.yukioooooo0.yige.R
+import com.yukioooooo0.yige.data.AppLog
 import com.yukioooooo0.yige.data.AppState
 import com.yukioooooo0.yige.data.LeaveCredential
 import com.yukioooooo0.yige.data.LeaveNotifier
@@ -86,7 +95,7 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showClearLeaveConfirm by remember { mutableStateOf(false) }
     var alertMessage by remember { mutableStateOf<String?>(null) }
-    var showBathDiagnostics by remember { mutableStateOf(false) }
+    var showAppLog by remember { mutableStateOf(false) }
     val updateController = rememberUpdateController()
 
     Column(
@@ -462,16 +471,68 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
                 )
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "诊断日志",
-            color = t.textTertiary, fontSize = 12.sp,
-            modifier = Modifier
-                .align(Alignment.CenterHorizontally)
-                .clip(RoundedCornerShape(8.dp))
-                .clickable { showBathDiagnostics = true }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-        )
+        // ---- 全量日志（低调入口，默认关，手动打开才记录）----
+        Spacer(Modifier.height(14.dp))
+        YigeCard {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "全量日志", color = t.textPrimary, fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            if (AppLog.enabled) {
+                                "记录中 · 已记录 ${AppLog.lineCount} 条"
+                            } else {
+                                "已关闭，不记录任何日志"
+                            },
+                            color = t.textSecondary, fontSize = 13.sp,
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = AppLog.enabled,
+                        onCheckedChange = { AppLog.setEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = t.onPrimary,
+                            checkedTrackColor = t.primary,
+                            uncheckedThumbColor = t.textTertiary,
+                            uncheckedTrackColor = t.background,
+                            uncheckedBorderColor = t.hairline,
+                        ),
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "出问题时打开开关，复现一次后查看并复制日志发给开发者。" +
+                        "只记时间、模块和结果，不记密码、验证码和手机号；" +
+                        "最多保留最近 500 条。",
+                    color = t.textTertiary, fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(t.background)
+                        .clickable { showAppLog = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "查看日志", color = t.textPrimary, fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        Icons.Filled.ChevronRight, contentDescription = "查看日志",
+                        tint = t.textTertiary, modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
     }
 
     if (showLogoutConfirm) {
@@ -508,11 +569,8 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
         InfoAlert(title = "提示", message = message, onDismiss = { alertMessage = null })
     }
     UpdateDialogs(updateController)
-    if (showBathDiagnostics) {
-        BleBathDiagnosticsDialog(
-            controller = state.bleBath,
-            onDismiss = { showBathDiagnostics = false },
-        )
+    if (showAppLog) {
+        AppLogDialog(onDismiss = { showAppLog = false })
     }
 }
 
@@ -585,4 +643,92 @@ private fun ThemeOption(theme: AppTheme, modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+/**
+ * 全量日志查看：最近 500 条（持久化，重启后仍在），可复制/清空。
+ * 内容只有时间、模块、动作、结果码/中文错误摘要，
+ * 不含密码/token/密钥/证件号/帧原文/完整手机号，可放心发给开发者排查。
+ */
+@Composable
+private fun AppLogDialog(onDismiss: () -> Unit) {
+    val t = LocalTokens.current
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    val logText = AppLog.text
+    val scrollState = rememberScrollState()
+    // 打开时滚到最新一条（日志按时间从旧到新排列）。
+    LaunchedEffect(Unit) { scrollState.scrollTo(scrollState.maxValue) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("全量日志", color = t.textPrimary, fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column {
+                Text(
+                    if (AppLog.enabled) {
+                        "记录中 · 共 ${AppLog.lineCount} 条，不含密码和手机号。"
+                    } else {
+                        "记录已关闭 · 共 ${AppLog.lineCount} 条，不含密码和手机号。"
+                    },
+                    color = t.textSecondary, fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(t.background)
+                        .padding(10.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            logText.ifEmpty {
+                                "还没有记录。打开全量日志开关，复现一次问题后" +
+                                    "这里会有日志，可复制发给开发者排查。"
+                            },
+                            color = t.textSecondary, fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.verticalScroll(scrollState),
+                        )
+                    }
+                }
+                if (copied) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("已复制到剪贴板", color = t.primary, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(logText))
+                    copied = true
+                },
+                enabled = logText.isNotEmpty(),
+            ) {
+                Text("复制日志", color = t.primary)
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(
+                    onClick = {
+                        AppLog.clear()
+                        copied = false
+                    },
+                    enabled = logText.isNotEmpty(),
+                ) {
+                    Text("清空", color = t.brickRed)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭", color = t.textSecondary)
+                }
+            }
+        },
+        containerColor = t.card,
+        shape = RoundedCornerShape(20.dp),
+    )
 }

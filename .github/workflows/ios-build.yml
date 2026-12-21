@@ -15,7 +15,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # 必须 macos-26（iOS 26 SDK）：胶囊 Tab/玻璃质感靠新 SDK，降级 runner 会让 UI 退化。排队就等，不要降级。
+    runs-on: macos-26
     defaults:
       run:
         working-directory: ios

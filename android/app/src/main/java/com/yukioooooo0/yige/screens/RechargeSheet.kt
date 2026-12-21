@@ -63,6 +63,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.yukioooooo0.yige.data.AppLog
 import com.yukioooooo0.yige.data.AppState
 import com.yukioooooo0.yige.data.RechargeCheckout
 import com.yukioooooo0.yige.data.RechargeGateway
@@ -662,6 +663,10 @@ private fun RechargeCheckoutDialog(
                                         if (isHttpUrl(url)) return false
                                         if (isReturnScheme(url)) {
                                             // 完美校园回跳：付款结束，关页核对到账。
+                                            AppLog.log(
+                                                "充值", "收银台回跳",
+                                                "付款流程结束，核对到账",
+                                            )
                                             onFinish()
                                             return true
                                         }
@@ -670,6 +675,10 @@ private fun RechargeCheckoutDialog(
                                         externalReturned = false
                                         onExternalLaunched()
                                         if (!openExternalUrl(ctx, url, view)) {
+                                            AppLog.log(
+                                                "充值", "拉起支付应用",
+                                                "失败：未找到可打开支付的应用",
+                                            )
                                             pageError =
                                                 "未找到可打开支付的应用，请确认已安装后重试"
                                         }
@@ -682,6 +691,11 @@ private fun RechargeCheckoutDialog(
                                         error: WebResourceError,
                                     ) {
                                         if (request.isForMainFrame) {
+                                            // 只记错误码，不记收银台链接。
+                                            AppLog.log(
+                                                "充值", "收银台页面加载",
+                                                "失败：错误码=${error.errorCode}",
+                                            )
                                             pageError = "支付页面加载失败，请检查网络后重试"
                                         }
                                     }

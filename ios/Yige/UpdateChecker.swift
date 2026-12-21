@@ -82,10 +82,20 @@ enum UpdateService {
         guard let latest = updates.max(by: { $0.build < $1.build }) else {
             // 全部源失败：抛第一个错误，调用方决定静默还是中文提示。
             for result in results {
-                if case .failure(let error) = result { throw error }
+                if case .failure(let error) = result {
+                    AppLog.shared.logError(
+                        module: "更新", action: "拉取更新源（全部失败）",
+                        error: error)
+                    throw error
+                }
             }
+            AppLog.shared.log(module: "更新", action: "拉取更新源",
+                              result: "失败 无可用源")
             throw URLError(.badServerResponse)
         }
+        AppLog.shared.log(
+            module: "更新", action: "拉取更新源",
+            result: "成功源=\(updates.count)/\(versionURLs.count) 最高版本=\(latest.version)(build \(latest.build)) 当前build=\(currentBuild) \(latest.build > currentBuild ? "有新版" : "已是最新")")
         return latest.build > currentBuild ? latest : nil
     }
 
@@ -119,16 +129,21 @@ enum UpdateService {
     /// 打开下载链接前逐个探测（HEAD，6 秒超时），返回第一个通的；
     /// 全不通时返回直连链接让浏览器自己试，不把用户卡死在 App 里。
     static func reachableDownloadURL(from urls: [URL]) async -> URL? {
-        for url in urls {
+        for (index, url) in urls.enumerated() {
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 6
             if let (_, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse,
                (200..<400).contains(http.statusCode) {
+                AppLog.shared.log(
+                    module: "更新", action: "探测下载源",
+                    result: "第\(index + 1)/\(urls.count)个源可用 HTTP=\(http.statusCode)")
                 return url
             }
         }
+        AppLog.shared.log(module: "更新", action: "探测下载源",
+                          result: "全部源探测失败，使用直连链接")
         return urls.last
     }
 
@@ -138,18 +153,31 @@ enum UpdateService {
         let defaults = UserDefaults.standard
         if let last = defaults.object(forKey: lastCheckKey) as? Date,
            Calendar.current.isDateInToday(last) {
+            AppLog.shared.log(module: "更新", action: "启动静默检查",
+                              result: "跳过（今日已检查）")
             return nil
         }
+        AppLog.shared.log(module: "更新", action: "启动静默检查",
+                          result: "开始")
         // 先记时间再请求：失败当天也不反复重试打扰。
         defaults.set(Date(), forKey: lastCheckKey)
         do {
             guard let update = try await fetchUpdate() else { return nil }
             // 没跳过过时 integer 返回 0，任何新版 build 都大于它，正常提醒。
             guard update.build > defaults.integer(forKey: skippedBuildKey) else {
+                AppLog.shared.log(
+                    module: "更新", action: "启动静默检查",
+                    result: "新版 build \(update.build) 已被跳过，不提醒")
                 return nil
             }
+            AppLog.shared.log(
+                module: "更新", action: "启动静默检查",
+                result: "发现新版 \(update.version)(build \(update.build))，将弹窗提醒")
             return update
         } catch {
+            // 失败细节已由 fetchUpdate 记日志，这里只记静默处理。
+            AppLog.shared.log(module: "更新", action: "启动静默检查",
+                              result: "失败，已静默忽略")
             return nil
         }
     }
@@ -162,12 +190,16 @@ enum UpdateService {
     /// 「跳过本次更新」：清掉当天已检查记录，下次启动静默检查
     /// 会重新拉取并再次提醒，不被每天一次的节流挡住。
     static func skipThisTime() {
+        AppLog.shared.log(module: "更新", action: "跳过本次更新",
+                          result: "下次启动再提醒")
         UserDefaults.standard.removeObject(forKey: lastCheckKey)
     }
 
     /// 「跳过此版本」：记住该 build，之后启动静默检查不再提醒
     /// 这个版本，出更高 build 再提醒；账号页手动检查不受影响。
     static func skipVersion(build: Int) {
+        AppLog.shared.log(module: "更新", action: "跳过此版本",
+                          result: "build=\(build)")
         UserDefaults.standard.set(build, forKey: skippedBuildKey)
     }
 }
@@ -190,6 +222,8 @@ private struct UpdateAlertModifier: ViewModifier {
         ) {
             // 三个按钮常驻（不随 update 变 nil 而消失），关弹窗动画中不闪空。
             Button("立即更新") {
+                AppLog.shared.log(module: "更新", action: "立即更新",
+                                  result: "探测下载源后打开链接")
                 if let info = update {
                     // 先探测哪个源能通再打开，避免跳到打不开的 GitHub 页面。
                     Task {

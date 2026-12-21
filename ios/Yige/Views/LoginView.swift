@@ -141,6 +141,8 @@ struct LoginView: View {
                 deviceId: state.account?.deviceId ?? deviceId)
             client = c
             codeSent = true
+            AppLog.shared.log(module: "完美校园", action: "发送短信验证码",
+                              result: "成功")
             showSentAlert = true
             countdown = 60
             Task {
@@ -150,6 +152,8 @@ struct LoginView: View {
                 }
             }
         } catch {
+            AppLog.shared.logError(module: "完美校园",
+                                   action: "发送短信验证码", error: error)
             errorText = error.userFacingMessage
         }
     }
@@ -164,12 +168,16 @@ struct LoginView: View {
                 mobile: mobile,
                 deviceId: state.account?.deviceId ?? deviceId, code: code)
             // 登录成功立即整体落盘（验证码一次性、每日配额有限，P6）。
+            AppLog.shared.log(module: "完美校园", action: "短信登录",
+                              result: "成功")
             KeychainStore.save(account)
             state.account = account
             state.errorMessage = nil
             await state.refresh()
             await state.loadHotWater()
         } catch {
+            AppLog.shared.logError(module: "完美校园", action: "短信登录",
+                                   error: error)
             errorText = error.userFacingMessage
         }
     }

@@ -229,8 +229,23 @@ final class WanxiaoClient {
                 ? nil : Int(Self.asDouble(u["type"])))
     }
 
-    /// token 静默重登（无需短信）。100600 为通用登录失效（P4）。
+    /// token 静默重登（无需短信），结果进全量日志（不记 token/手机号）。
     func relogin(account: inout Account) async throws -> Bool {
+        do {
+            let ok = try await performRelogin(account: &account)
+            AppLog.shared.log(
+                module: "完美校园", action: "静默重登",
+                result: ok ? "成功" : "未成功（服务端未返回账号）")
+            return ok
+        } catch {
+            AppLog.shared.logError(
+                module: "完美校园", action: "静默重登", error: error)
+            throw error
+        }
+    }
+
+    /// 100600 为通用登录失效（P4）。
+    private func performRelogin(account: inout Account) async throws -> Bool {
         try await changeKey()
         let res = try await call("cam_iface46/loginnew.action", plain: [
             "appCode": "M002",
@@ -407,9 +422,8 @@ final class WanxiaoClient {
         try Self.throwIfFailed(res)
         let fields = Self.diagnosticFieldPaths(res)
         guard let target = Self.parsePayTarget(res) else {
-            // 只记字段名清单，不记签名全文/凭据/字段值。
-            NSLog("校园卡充值下单未解析到付款链接，响应字段：%@",
-                  fields.joined(separator: ", "))
+            // 只把字段名清单带进错误（不记签名全文/凭据/字段值），
+            // 由调用方进全量日志；不再无条件写系统日志。
             throw RechargeError.noPayTarget(
                 diagnostic: fields.joined(separator: "、"))
         }

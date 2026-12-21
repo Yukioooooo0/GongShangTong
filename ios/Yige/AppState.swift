@@ -36,6 +36,8 @@ final class AppState: ObservableObject {
     /// 用默认值继续查渠道）；退出/失效时清掉。
     private var rechargeFieldsAttempted = false
     private var hotWaterPollTask: Task<Void, Never>?
+    /// 热水轮询连续失败只记首条进日志，避免 5 秒一条刷满。
+    private var hotWaterPollFailureLogged = false
 
     // 智慧用水 · 蓝牙洗浴（状态机自带 BLE，依赖由这里注入）
     let bluetoothBath = BluetoothBathManager()
@@ -86,10 +88,32 @@ final class AppState: ObservableObject {
     /// 曾登录但会话已失效（账号信息还在，等重新登录）。
     var sessionExpired: Bool { account != nil && !isLoggedIn }
 
+    /// 统一日志包装：成功记结果、失败记结果码/中文摘要后原样抛回。
+    /// success 只拼计数/状态类信息，绝不拼凭据与个人标识。
+    private func logged<T>(module: String, action: String,
+                           success: (T) -> String = { _ in "成功" },
+                           operation: @MainActor () async throws -> T)
+        async throws -> T {
+        do {
+            let value = try await operation()
+            AppLog.shared.log(module: module, action: action,
+                              result: success(value))
+            return value
+        } catch {
+            AppLog.shared.logError(module: module, action: action,
+                                   error: error)
+            throw error
+        }
+    }
+
     /// 落到未登录状态：清失效会话/密钥/token 与已加载数据，
     /// 保留账号信息（姓名/手机号/deviceId）方便重新登录。
     func markSessionExpired() {
         guard var acc = account else { return }
+        if !acc.session.isEmpty {
+            AppLog.shared.log(module: "完美校园", action: "登录失效",
+                              result: "落到未登录状态")
+        }
         acc.session = ""
         acc.key = ""
         acc.token = ""
@@ -146,9 +170,17 @@ final class AppState: ObservableObject {
             throw WanxiaoError.server(code: "", message: "请先登录完美校园")
         }
         let client = WanxiaoClient(session: account.session, key: account.key)
-        let ctx = try await client.waterContext(account: account)
-        waterContext = ctx
-        return ctx
+        do {
+            let ctx = try await client.waterContext(account: account)
+            waterContext = ctx
+            AppLog.shared.log(module: "智慧用水", action: "获取H5票据",
+                              result: "成功\(force ? "（强制刷新）" : "")")
+            return ctx
+        } catch {
+            AppLog.shared.logError(module: "智慧用水", action: "获取H5票据",
+                                   error: error)
+            throw error
+        }
     }
 
     private var hotWaterClient: WanxiaoClient {
@@ -164,6 +196,7 @@ final class AppState: ObservableObject {
             let ctx = try await ensureWaterContext()
             hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
             hotWaterError = nil
+            logHotWaterLoaded()
         } catch let error where error.isCancellationSignal {
             return
         } catch {
@@ -172,13 +205,23 @@ final class AppState: ObservableObject {
                 let ctx = try await ensureWaterContext(force: true)
                 hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
                 hotWaterError = nil
+                logHotWaterLoaded()
             } catch let retryError where retryError.isCancellationSignal {
                 return
             } catch {
+                AppLog.shared.logError(module: "热水", action: "加载热水信息",
+                                       error: retryError)
                 hotWaterError = error.userFacingMessage
             }
         }
         restoreHotWaterSessionIfNeeded()
+    }
+
+    private func logHotWaterLoaded() {
+        let limit = hotWaterInfo?.limit
+        AppLog.shared.log(
+            module: "热水", action: "加载热水信息",
+            result: "成功 限额=\(limit?.maxFareFen ?? 0)分/\(limit?.maxTimeMinutes ?? 0)分钟")
     }
 
     private func restoreHotWaterSessionIfNeeded() {
@@ -207,14 +250,23 @@ final class AppState: ObservableObject {
         }
         isHotWaterBusy = true
         defer { isHotWaterBusy = false }
-        let ctx = try await ensureWaterContext()
-        let session = try await hotWaterClient.openHotWaterValve(
-            ctx, termcode: termcode, qrContent: qrContent, limit: limit)
-        hotWaterSession = session
-        hotWaterNotice = nil
-        hotWaterError = nil
-        persistHotWaterSession()
-        startHotWaterPolling()
+        do {
+            let ctx = try await ensureWaterContext()
+            let session = try await hotWaterClient.openHotWaterValve(
+                ctx, termcode: termcode, qrContent: qrContent, limit: limit)
+            hotWaterSession = session
+            hotWaterNotice = nil
+            hotWaterError = nil
+            persistHotWaterSession()
+            startHotWaterPolling()
+            AppLog.shared.log(
+                module: "热水", action: "开阀",
+                result: "成功 方式=\(qrContent == nil ? "终端码" : "扫码")")
+        } catch {
+            AppLog.shared.logError(module: "热水", action: "开阀",
+                                   error: error)
+            throw error
+        }
     }
 
     /// 使用中每 5 秒轮询；自动结束（到限时/限费/异常）时清会话并提示。
@@ -229,7 +281,11 @@ final class AppState: ObservableObject {
                     let ctx = try await self.ensureWaterContext()
                     let status = try await self.hotWaterClient
                         .pollHotWaterValve(ctx, session: session)
+                    self.hotWaterPollFailureLogged = false
                     if !status.isRunning {
+                        AppLog.shared.log(
+                            module: "热水", action: "轮询确认用水结束",
+                            result: "termStatus=\(status.termStatus) endType=\(status.endType)")
                         self.finishHotWater(
                             notice: "用水已结束，扣费稍后在消费明细中查询")
                         return
@@ -237,6 +293,12 @@ final class AppState: ObservableObject {
                 } catch let error where error.isCancellationSignal {
                     return
                 } catch {
+                    if !self.hotWaterPollFailureLogged {
+                        self.hotWaterPollFailureLogged = true
+                        AppLog.shared.logError(module: "热水",
+                                               action: "使用中轮询",
+                                               error: error)
+                    }
                     // 轮询失败不中断使用中状态，下一轮再试；
                     // 票据过期时下轮 ensure 会复用旧票据，强制刷新一次。
                     self.waterContext = nil
@@ -246,6 +308,7 @@ final class AppState: ObservableObject {
     }
 
     private func finishHotWater(notice: String) {
+        AppLog.shared.log(module: "热水", action: "用水结束", result: notice)
         hotWaterPollTask?.cancel()
         hotWaterPollTask = nil
         hotWaterSession = nil
@@ -259,8 +322,14 @@ final class AppState: ObservableObject {
         guard let session = hotWaterSession, !isHotWaterBusy else { return }
         isHotWaterBusy = true
         defer { isHotWaterBusy = false }
-        let ctx = try await ensureWaterContext()
-        try await hotWaterClient.closeHotWaterValve(ctx, session: session)
+        do {
+            let ctx = try await ensureWaterContext()
+            try await hotWaterClient.closeHotWaterValve(ctx, session: session)
+        } catch {
+            AppLog.shared.logError(module: "热水", action: "关阀",
+                                   error: error)
+            throw error
+        }
         finishHotWater(notice: "关阀成功，您的用水信息请稍后在消费明细中查询")
     }
 
@@ -269,9 +338,18 @@ final class AppState: ObservableObject {
         guard !isHotWaterBusy else { return }
         isHotWaterBusy = true
         defer { isHotWaterBusy = false }
-        let ctx = try await ensureWaterContext()
-        try await hotWaterClient.saveHotWaterLimit(ctx, limit: limit)
-        hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
+        do {
+            let ctx = try await ensureWaterContext()
+            try await hotWaterClient.saveHotWaterLimit(ctx, limit: limit)
+            hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
+            AppLog.shared.log(
+                module: "热水", action: "保存限额",
+                result: "成功 \(limit.maxFareFen)分/\(limit.maxTimeMinutes)分钟")
+        } catch {
+            AppLog.shared.logError(module: "热水", action: "保存限额",
+                                   error: error)
+            throw error
+        }
     }
 
     /// 刷新全部数据；并发调用共享同一任务（不互相取消），
@@ -293,10 +371,15 @@ final class AppState: ObservableObject {
         defer { isRefreshing = false }
         do {
             try await loadAll(account: acc)
+            AppLog.shared.log(module: "完美校园", action: "刷新全部数据",
+                              result: "成功")
         } catch let error where error.isCancellationSignal {
             // 取消是内部信号：不显示横幅、不触发重登。
             return
         } catch {
+            AppLog.shared.logError(module: "完美校园",
+                                   action: "刷新全部数据（将尝试静默重登）",
+                                   error: error)
             // 静默重登后重试
             let client = WanxiaoClient()
             var reloginExpired = false
@@ -315,10 +398,16 @@ final class AppState: ObservableObject {
                 do {
                     try await loadAll(account: acc)
                     errorMessage = nil
+                    AppLog.shared.log(module: "完美校园",
+                                      action: "静默重登后刷新",
+                                      result: "成功")
                     return
                 } catch let retryError where retryError.isCancellationSignal {
                     return
                 } catch {
+                    AppLog.shared.logError(module: "完美校园",
+                                           action: "静默重登后刷新",
+                                           error: retryError)
                     if let wanxiao = error as? WanxiaoError,
                        wanxiao.isAuthExpired {
                         markSessionExpired()
@@ -343,7 +432,16 @@ final class AppState: ObservableObject {
 
     private func loadAll(account acc: Account) async throws {
         let client = WanxiaoClient(session: acc.session, key: acc.key)
-        let (bal, outid) = try await client.queryBalance(account: acc)
+        let (bal, outid): (balance: CardBalance, outid: String)
+        do {
+            (bal, outid) = try await client.queryBalance(account: acc)
+        } catch {
+            AppLog.shared.logError(module: "完美校园",
+                                   action: "查询校园卡余额", error: error)
+            throw error
+        }
+        AppLog.shared.log(module: "完美校园", action: "查询校园卡余额",
+                          result: "成功")
         balance = bal
         if !outid.isEmpty, var updated = account {
             updated.outid = outid
@@ -352,12 +450,28 @@ final class AppState: ObservableObject {
         }
         // 水电与饮用水任一失败不拖垮整页，错误单独提示。
         var firstError: Error?
-        do { elec = try await client.fetchElec(account: acc) }
-        catch let error where error.isCancellationSignal { /* 取消不提示 */ }
-        catch { firstError = error }
-        do { drinkingWater = try await client.fetchDrinkingWater(account: acc) }
-        catch let error where error.isCancellationSignal { /* 取消不提示 */ }
-        catch { if firstError == nil { firstError = error } }
+        do {
+            elec = try await client.fetchElec(account: acc)
+            AppLog.shared.log(
+                module: "水电", action: "加载水电",
+                result: "成功 电表=\(elec?.electricity == nil ? "无" : "有") 水表=\(elec?.roomWaterMeter == nil ? "无" : "有")")
+        } catch let error where error.isCancellationSignal { /* 取消不提示 */ }
+        catch {
+            AppLog.shared.logError(module: "水电", action: "加载水电",
+                                   error: error)
+            firstError = error
+        }
+        do {
+            drinkingWater = try await client.fetchDrinkingWater(account: acc)
+            AppLog.shared.log(
+                module: "饮用水", action: "加载饮用水",
+                result: "成功 今日=\(drinkingWater?.todayCount ?? 0)次 本月=\(drinkingWater?.monthCount ?? 0)次")
+        } catch let error where error.isCancellationSignal { /* 取消不提示 */ }
+        catch {
+            AppLog.shared.logError(module: "饮用水", action: "加载饮用水",
+                                   error: error)
+            if firstError == nil { firstError = error }
+        }
         lastUpdated = Date()
         if let firstError { throw firstError }
         errorMessage = nil
@@ -376,6 +490,8 @@ final class AppState: ObservableObject {
                 && acc.rechargeIdType != nil) {
             return acc
         }
+        AppLog.shared.log(module: "充值", action: "补取充值字段",
+                          result: "字段缺失，静默重登补取")
         let client = WanxiaoClient()
         do {
             guard try await client.relogin(account: &acc) else {
@@ -402,6 +518,8 @@ final class AppState: ObservableObject {
         do {
             return try await operation(acc)
         } catch let error as WanxiaoError where error.isAuthExpired {
+            AppLog.shared.log(module: "充值", action: "会话失效",
+                              result: "静默重登后重试一次")
             guard var fresh = account else { throw error }
             let client = WanxiaoClient()
             do {
@@ -421,18 +539,38 @@ final class AppState: ObservableObject {
     }
 
     func loadRechargeGateways() async throws -> [RechargeGateway] {
-        try await withRechargeRetry { acc in
-            try await WanxiaoClient(session: acc.session, key: acc.key)
-                .fetchRechargeGateways(account: acc)
+        try await logged(
+            module: "充值", action: "查询充值渠道",
+            success: { gateways in
+                "成功 \(gateways.count)个："
+                    + gateways.map(\.name).joined(separator: "、")
+            }
+        ) {
+            try await withRechargeRetry { acc in
+                try await WanxiaoClient(session: acc.session, key: acc.key)
+                    .fetchRechargeGateways(account: acc)
+            }
         }
     }
 
     func createRechargeOrder(gateway: RechargeGateway,
                              amountText: String) async throws -> RechargeOrder {
-        try await withRechargeRetry { acc in
-            try await WanxiaoClient(session: acc.session, key: acc.key)
-                .createRechargeOrder(account: acc, gateway: gateway,
-                                     amountText: amountText)
+        try await logged(
+            module: "充值", action: "创建充值订单",
+            success: { order in
+                let target: String
+                switch order.target {
+                case .url: target = "收银台链接"
+                case .html: target = "收银台表单"
+                }
+                return "成功 渠道=\(gateway.name) 金额=\(amountText)元 付款方式=\(target)"
+            }
+        ) {
+            try await withRechargeRetry { acc in
+                try await WanxiaoClient(session: acc.session, key: acc.key)
+                    .createRechargeOrder(account: acc, gateway: gateway,
+                                         amountText: amountText)
+            }
         }
     }
 
@@ -441,10 +579,21 @@ final class AppState: ObservableObject {
         guard isLoggedIn else { return nil }
         // 会话失效时静默重登重试一次（与查渠道/下单一致），
         // 否则充值前查不到余额会被误判为不能充值、到账也核对不了。
-        guard let (bal, outid) = try? await withRechargeRetry({ acc in
-            try await WanxiaoClient(session: acc.session, key: acc.key)
-                .queryBalance(account: acc)
-        }) else { return nil }
+        let bal: CardBalance
+        let outid: String
+        do {
+            (bal, outid) = try await withRechargeRetry { acc in
+                try await WanxiaoClient(session: acc.session, key: acc.key)
+                    .queryBalance(account: acc)
+            }
+        } catch {
+            AppLog.shared.logError(module: "充值",
+                                   action: "刷新校园卡余额", error: error)
+            return nil
+        }
+        AppLog.shared.log(
+            module: "充值", action: "刷新校园卡余额",
+            result: "成功 余额=¥\(String(format: "%.2f", bal.total))")
         balance = bal
         if !outid.isEmpty, var updated = account {
             updated.outid = outid
@@ -460,15 +609,22 @@ final class AppState: ObservableObject {
     func checkRechargeArrival(balanceBefore: Double,
                               amount: Double) async -> (arrived: Bool,
                                                          balance: CardBalance?) {
+        AppLog.shared.log(
+            module: "充值", action: "核对到账",
+            result: "开始 充值前余额=¥\(String(format: "%.2f", balanceBefore)) 金额=¥\(String(format: "%.2f", amount))")
         for delay in [0, 2, 4] as [UInt64] {
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             }
             guard let bal = await refreshCardBalance() else { continue }
             if bal.total >= balanceBefore + amount - 0.01 {
+                AppLog.shared.log(module: "充值", action: "核对到账",
+                                  result: "已到账")
                 return (true, bal)
             }
         }
+        AppLog.shared.log(module: "充值", action: "核对到账",
+                          result: "暂未查到到账")
         return (false, balance)
     }
 
@@ -518,16 +674,27 @@ final class AppState: ObservableObject {
             leaveRecords = try await leaveClient.list(
                 credential: credential, xqId: student.xqId)
             leaveError = nil
-            // 销假列表失败不拖垮请假页（保留旧数据，不弹横幅）。
-            if let eliminates = try? await leaveClient.eliminateList(
-                credential: credential, xqId: student.xqId) {
-                eliminateRecords = eliminates
+            // 销假列表失败不拖垮请假页（保留旧数据，不弹横幅），
+            // 但失败要进日志，否则排查时无从知道销假列表没刷出来。
+            do {
+                eliminateRecords = try await leaveClient.eliminateList(
+                    credential: credential, xqId: student.xqId)
+            } catch let error where error.isCancellationSignal {
+                // 取消不记失败。
+            } catch {
+                AppLog.shared.logError(module: "请假", action: "加载销假列表",
+                                       error: error)
             }
+            AppLog.shared.log(
+                module: "请假", action: "刷新请假列表",
+                result: "成功 请假=\(leaveRecords.count)条 销假=\(eliminateRecords.count)条")
             // 状态变化通知 + Live Activity 同步。
             await LeaveNotifier.process(records: leaveRecords)
         } catch let error where error.isCancellationSignal {
             return
         } catch {
+            AppLog.shared.logError(module: "请假", action: "刷新请假列表",
+                                   error: error)
             leaveError = error.userFacingMessage
         }
     }
@@ -536,14 +703,24 @@ final class AppState: ObservableObject {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        return try await leaveClient.detail(credential: credential, id: id)
+        return try await logged(module: "请假", action: "查看请假详情") {
+            try await leaveClient.detail(credential: credential, id: id)
+        }
     }
 
     func submitLeave(_ submission: LeaveSubmission) async throws {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        try await leaveClient.submit(credential: credential, submission)
+        // 只记类型/是否出校，绝不记手机号、家长电话与请假事由。
+        try await logged(
+            module: "请假", action: "提交请假",
+            success: { _ in
+                "成功 类型=\(submission.type == 1 ? "事假" : "病假") 出校=\(submission.gateType == 1 ? "是" : "否")"
+            }
+        ) {
+            try await leaveClient.submit(credential: credential, submission)
+        }
         await refreshLeave()
         // 提交成功：请求通知权限（开着提醒时）、启动灵动岛、排后台刷新。
         if LeaveNotifier.reminderEnabled {
@@ -560,7 +737,9 @@ final class AppState: ObservableObject {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        try await leaveClient.revoke(credential: credential, id: id)
+        try await logged(module: "请假", action: "撤销请假") {
+            try await leaveClient.revoke(credential: credential, id: id)
+        }
         await refreshLeave()
     }
 
@@ -570,19 +749,24 @@ final class AppState: ObservableObject {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        if waiting {
-            return try await leaveClient.eliminateWaitingDetail(
+        return try await logged(module: "请假", action: "查看销假详情") {
+            if waiting {
+                return try await leaveClient.eliminateWaitingDetail(
+                    credential: credential, id: id)
+            }
+            return try await leaveClient.eliminateDetail(
                 credential: credential, id: id)
         }
-        return try await leaveClient.eliminateDetail(
-            credential: credential, id: id)
     }
 
     func submitEliminate(qjid: String) async throws {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        try await leaveClient.submitEliminate(credential: credential, qjid: qjid)
+        try await logged(module: "请假", action: "提交销假") {
+            try await leaveClient.submitEliminate(
+                credential: credential, qjid: qjid)
+        }
         await refreshLeave()
     }
 
@@ -590,7 +774,10 @@ final class AppState: ObservableObject {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        try await leaveClient.revokeEliminate(credential: credential, xjid: xjid)
+        try await logged(module: "请假", action: "撤销销假") {
+            try await leaveClient.revokeEliminate(
+                credential: credential, xjid: xjid)
+        }
         await refreshLeave()
     }
 
@@ -598,8 +785,10 @@ final class AppState: ObservableObject {
         guard let credential = KeychainStore.loadLeaveCredential() else {
             throw LeaveError.noCredential
         }
-        try await leaveClient.resubmitEliminate(
-            credential: credential, xjid: xjid, qjid: qjid)
+        try await logged(module: "请假", action: "再次提交销假") {
+            try await leaveClient.resubmitEliminate(
+                credential: credential, xjid: xjid, qjid: qjid)
+        }
         await refreshLeave()
     }
 }

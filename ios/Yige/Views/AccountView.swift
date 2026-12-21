@@ -110,7 +110,8 @@ struct AccountView: View {
     @State private var checkingUpdate = false
     @State private var availableUpdate: UpdateInfo?
     @State private var updateMessage: UpdateMessage?
-    @State private var showDiagnosticLog = false
+    @State private var showAppLog = false
+    @ObservedObject private var appLog = AppLog.shared
 
     /// 手动检查的中文结果提示（已是最新 / 检查失败）。
     private struct UpdateMessage: Identifiable {
@@ -157,6 +158,8 @@ struct AccountView: View {
         // 确认弹窗统一居中 .alert，不用 confirmationDialog（顶部气泡位置异常）。
         .alert("退出完美校园登录？", isPresented: $showLogoutConfirm) {
             Button("退出登录", role: .destructive) {
+                AppLog.shared.log(module: "账号", action: "退出完美校园登录",
+                                  result: "已操作")
                 state.logout()
             }
             Button("取消", role: .cancel) {}
@@ -165,6 +168,8 @@ struct AccountView: View {
         }
         .alert("清除请假账号？", isPresented: $showClearLeaveConfirm) {
             Button("清除", role: .destructive) {
+                AppLog.shared.log(module: "账号", action: "清除请假账号",
+                                  result: "已操作")
                 KeychainStore.clearLeaveCredential()
                 leaveCredential = nil
                 state.syncLeaveCredentialFlag()
@@ -343,6 +348,8 @@ struct AccountView: View {
                         studentId: studentId.trimmingCharacters(in: .whitespaces),
                         password: password)
                     KeychainStore.saveLeaveCredential(credential)
+                    AppLog.shared.log(module: "账号", action: "保存请假账号",
+                                      result: "已保存到钥匙串")
                     leaveCredential = credential
                     Task { await state.refreshLeave() }
                     password = ""
@@ -505,7 +512,7 @@ struct AccountView: View {
             }
             .padding(16)
             .yigeCard()
-            diagnosticLogRow
+            appLogRow
         }
     }
 
@@ -532,27 +539,41 @@ struct AccountView: View {
         }
     }
 
-    /// 洗浴诊断日志的唯一入口：版本卡下方小字，低调不打扰。
-    private var diagnosticLogRow: some View {
-        HStack {
-            Spacer()
-            Button {
-                showDiagnosticLog = true
-            } label: {
-                Label("诊断日志", systemImage: "doc.text.magnifyingglass")
+    /// 全量日志入口：版本卡下方小字，低调不打扰。
+    /// 开关默认关，关着完全不记录；用户排查问题时手动打开，
+    /// 操作一遍后点「查看」复制日志发给开发者。
+    private var appLogRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Label("全量日志", systemImage: "doc.text.magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(Tokens.textTertiary)
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { appLog.isEnabled },
+                    set: { appLog.setEnabled($0) }))
+                    .labelsHidden()
+                    .tint(Tokens.primary)
+                    .accessibilityLabel("全量日志开关")
+                Button("查看") {
+                    showAppLog = true
+                }
+                .font(.caption)
+                .foregroundStyle(Tokens.textSecondary)
             }
-            .buttonStyle(.plain)
+            Text("默认关闭，关闭时完全不记录。开启后记录登录、刷新、水电、饮用水、热水、洗浴、充值、请假与更新检查的结果和错误，已脱敏（不记密码、令牌、证件号），最多保留最近 500 条。")
+                .font(.caption)
+                .foregroundStyle(Tokens.textTertiary)
         }
         .padding(.horizontal, 4)
-        .sheet(isPresented: $showDiagnosticLog) {
-            BathDiagnosticLogView(bath: state.bluetoothBath)
+        .sheet(isPresented: $showAppLog) {
+            AppLogView()
         }
     }
 
     /// 手动检查：有新版弹更新弹窗，已是最新/失败给中文提示，不露英文错误。
     private func checkUpdateManually() async {
+        AppLog.shared.log(module: "更新", action: "手动检查更新", result: "开始")
         checkingUpdate = true
         defer { checkingUpdate = false }
         UpdateService.markCheckedToday()
@@ -622,41 +643,45 @@ private struct GitHubMark: Shape {
     }
 }
 
-/// 洗浴诊断日志查看页：最近一次会话的每一步，可复制发给开发者排查。
-/// 入口只在账号页版本卡下方（洗浴卡上不放，避免打扰日常使用）。
-private struct BathDiagnosticLogView: View {
-    @ObservedObject var bath: BluetoothBathManager
+/// 全量日志查看页：可查看/复制/清空。入口只在账号页版本卡下方。
+private struct AppLogView: View {
+    @ObservedObject private var appLog = AppLog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var logCopied = false
+    @State private var showClearConfirm = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(bath.diagnosticLogText.isEmpty
-                     ? "暂无诊断日志。连接一次洗浴设备后，这里会记录最近一次会话的每一步，可复制发给开发者排查。"
-                     : bath.diagnosticLogText)
+                Text(appLog.lineCount == 0
+                     ? "暂无日志。在账号页打开「全量日志」开关后，操作 App，这里会记录各功能的结果和错误，可复制发给开发者排查。关闭开关后不再记录，已记录的仍可查看、复制或清空。"
+                     : appLog.text())
                     .font(.system(.caption, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
             }
-            .onChange(of: bath.diagnosticLogText) { _, _ in
+            .onChange(of: appLog.revision) { _, _ in
                 // 日志在查看期间更新了，旧的「已复制」不再成立。
                 logCopied = false
             }
-            .navigationTitle("洗浴诊断日志")
+            .navigationTitle("全量日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("清空", role: .destructive) {
+                        showClearConfirm = true
+                    }
+                    .disabled(appLog.lineCount == 0)
                     Button(logCopied ? "已复制" : "复制") {
-                        // 日志含终端码/余额：只进本机剪贴板（不经 Handoff
-                        // 同步到其他设备），10 分钟后自动过期。
+                        // 日志只进本机剪贴板（不经 Handoff 同步到
+                        // 其他设备），10 分钟后自动过期。
                         UIPasteboard.general.setItems(
                             [[UTType.plainText.identifier:
-                                bath.diagnosticLogText]],
+                                appLog.text()]],
                             options: [
                                 .localOnly: true,
                                 .expirationDate:
@@ -664,8 +689,18 @@ private struct BathDiagnosticLogView: View {
                             ])
                         logCopied = true
                     }
-                    .disabled(bath.diagnosticLogText.isEmpty)
+                    .disabled(appLog.lineCount == 0)
                 }
+            }
+            // 确认弹窗统一居中 .alert，不用 confirmationDialog。
+            .alert("清空全量日志？", isPresented: $showClearConfirm) {
+                Button("清空", role: .destructive) {
+                    appLog.clear()
+                    logCopied = false
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("本机保存的日志会被删除，无法恢复。")
             }
         }
     }

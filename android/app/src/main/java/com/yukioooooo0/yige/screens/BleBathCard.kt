@@ -20,14 +20,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
@@ -49,12 +45,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -979,86 +972,4 @@ private fun BathBusyView(
         }
         Spacer(Modifier.height(6.dp))
     }
-}
-
-/**
- * 洗浴诊断日志查看：最近一次会话（持久化，重启后仍在），可复制/清除。
- * 内容只有命令/帧长/type/resultcode/retcode/断开状态码，
- * 不含 R1/R2 与任何凭据，可放心发给开发者排查。
- * 只从账号页版本更新卡下方的小字「诊断日志」入口打开。
- */
-@Composable
-fun BleBathDiagnosticsDialog(
-    controller: BleBathController,
-    onDismiss: () -> Unit,
-) {
-    val t = LocalTokens.current
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf(false) }
-    val logText = controller.diagnosticLog
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text("洗浴诊断日志", color = t.textPrimary, fontWeight = FontWeight.Bold)
-        },
-        text = {
-            Column {
-                Text(
-                    "最近一次洗浴会话记录，不含密钥和凭据。",
-                    color = t.textSecondary, fontSize = 13.sp,
-                )
-                Spacer(Modifier.height(10.dp))
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(t.background)
-                        .padding(10.dp),
-                ) {
-                    SelectionContainer {
-                        Text(
-                            logText.ifEmpty { "还没有记录，连接一次洗浴设备后这里会有日志。" },
-                            color = t.textSecondary, fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.verticalScroll(rememberScrollState()),
-                        )
-                    }
-                }
-                if (copied) {
-                    Spacer(Modifier.height(8.dp))
-                    Text("已复制到剪贴板", color = t.primary, fontSize = 13.sp)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    clipboard.setText(AnnotatedString(logText))
-                    copied = true
-                },
-                enabled = logText.isNotEmpty(),
-            ) {
-                Text("复制日志", color = t.primary)
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(
-                    onClick = {
-                        controller.clearDiagnosticLog()
-                        copied = false
-                    },
-                    enabled = logText.isNotEmpty(),
-                ) {
-                    Text("清除", color = t.brickRed)
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("关闭", color = t.textSecondary)
-                }
-            }
-        },
-        containerColor = t.card,
-        shape = RoundedCornerShape(20.dp),
-    )
 }

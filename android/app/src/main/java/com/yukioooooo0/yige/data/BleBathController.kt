@@ -81,20 +81,10 @@ class BleBathController(
         private set
 
     /**
-     * 洗浴诊断日志（最近一次会话，持久化）：账号页「诊断日志」小字入口查看复制。
+     * 洗浴日志并入全量日志（[AppLog]，账号页开关打开才记录）：
      * 只含命令/帧长/type/resultcode/retcode/断开状态码，无 R1/R2/凭据。
      */
-    private val diagnostics = BleBathDiagnostics(appContext)
-    var diagnosticLog by mutableStateOf(diagnostics.text)
-        private set
-
-    init {
-        diagnostics.onChanged = { diagnosticLog = it }
-    }
-
-    fun clearDiagnosticLog() = diagnostics.clear()
-
-    private fun log(message: String) = diagnostics.log(message)
+    private fun log(message: String) = AppLog.log("洗浴蓝牙", message)
 
     /** 本次有效限额：本地保存优先，其次平台默认，最后文档实测默认值。 */
     val effectiveLimit: HotWaterLimit
@@ -158,9 +148,11 @@ class BleBathController(
                     fetchList(forceContext = true)
                 }
                 loadError = null
+                log("加载设备列表成功（${devices.size} 台）")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                log("加载设备列表失败：${describeError(e)}")
                 loadError = e.userFacingMessage()
             } finally {
                 isLoading = false
@@ -310,7 +302,7 @@ class BleBathController(
         notice = null
         alert = null
         startStage = ""
-        diagnostics.beginSession(termCode, isBind)
+        log("会话开始 ${if (isBind) "绑定" else "连接"} 终端码=$termCode")
         val conn = BleWaterConnection(appContext)
         connection = conn
         conn.onEvent = { message -> log(message) }
@@ -1012,6 +1004,7 @@ class BleBathController(
                     memo = memo,
                     id = device.id,
                 )
+                log("EditWaterTerm optype=$optype retcode=$retcode")
                 if (retcode == 100) {
                     notice = successNotice
                     load(force = true)
@@ -1022,6 +1015,7 @@ class BleBathController(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                log("EditWaterTerm optype=$optype 失败：${describeError(e)}")
                 alert = e.userFacingMessage() ?: "操作失败，请稍后重试"
             } finally {
                 isEditingDevice = false
@@ -1062,10 +1056,18 @@ class BleBathController(
             if (gen != generation) break
             val type = jsonInt(noti.opt("type"))
             val waiter = waiters.remove(type)
-            log(
-                "解帧 type=$type resultcode=${jsonInt(noti.opt("resultcode"))}" +
-                    if (waiter != null) " → 交等待者" else "（无等待者，忽略）"
-            )
+            val resultcode = jsonInt(noti.opt("resultcode"))
+            // 防刷屏：使用中轮询（type=4，717ms 一轮）与无等待者的保活
+            // 回帧成功不逐条记，否则 500 条全量日志几分钟就被冲掉；
+            // 轮询首轮成功与失败在 startPolling 里另记，异常码照记。
+            val routine = resultcode == 0 &&
+                (type == TYPE_CONTROL_STATUS || waiter == null)
+            if (!routine) {
+                log(
+                    "解帧 type=$type resultcode=$resultcode" +
+                        if (waiter != null) " → 交等待者" else "（无等待者，忽略）"
+                )
+            }
             // 无等待者的应答（如保活回帧）直接忽略，不串扰其他流程。
             waiter?.complete(noti)
         }
@@ -1205,7 +1207,7 @@ class BleBathController(
 
     /**
      * 退出登录/登录失效/换账号：断开并清掉全部洗浴状态。
-     * 诊断日志保留（最近一次会话，账号页可查看/手动清除）。
+     * 全量日志由用户开关控制，不随退出清除（账号页可查看/手动清空）。
      */
     fun reset() {
         loadJob?.cancel()

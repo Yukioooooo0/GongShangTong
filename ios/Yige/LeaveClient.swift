@@ -319,7 +319,19 @@ final class LeaveClient {
 
     // MARK: - 登录与鉴权
 
+    /// 登录结果进全量日志（绝不记学号/密码/JWT/Cookie）。
     private func login(credential: LeaveCredential) async throws {
+        do {
+            try await performLogin(credential: credential)
+            AppLog.shared.log(module: "请假", action: "登录", result: "成功")
+        } catch {
+            AppLog.shared.logError(module: "请假", action: "登录",
+                                   error: error)
+            throw error
+        }
+    }
+
+    private func performLogin(credential: LeaveCredential) async throws {
         // 先清旧鉴权：重登失败或没下发新 Cookie 时，绝不能拿过期的旧 Cookie/JWT 重试。
         jwt = nil
         jsessionId = nil
@@ -384,6 +396,9 @@ final class LeaveClient {
                 return try await businessCall(path, params: params)
             } catch let error as LeaveError where error.isAuthExpired {
                 relogins += 1
+                AppLog.shared.log(
+                    module: "请假", action: "会话过期自动重登",
+                    result: "第\(relogins)次 接口=\(path)")
                 guard relogins <= 3 else { throw error }
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 try await login(credential: credential)

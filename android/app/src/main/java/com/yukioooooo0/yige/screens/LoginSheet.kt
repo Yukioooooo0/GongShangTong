@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.yukioooooo0.yige.data.AppLog
 import com.yukioooooo0.yige.data.AppState
 import com.yukioooooo0.yige.data.WanxiaoClient
 import com.yukioooooo0.yige.data.userFacingMessage
@@ -146,10 +147,12 @@ fun LoginSheet(state: AppState, onDismiss: () -> Unit) {
                         scope.launch {
                             try {
                                 client.sendSMSCode(mobile, deviceId)
+                                AppLog.success("完美校园", "发送短信验证码")
                                 codeSent = true
                                 showSentAlert = true
                                 countdown = 60
                             } catch (e: Exception) {
+                                AppLog.failure("完美校园", "发送短信验证码", e)
                                 alertMessage = e.userFacingMessage()
                             } finally {
                                 busy = false
@@ -174,6 +177,7 @@ fun LoginSheet(state: AppState, onDismiss: () -> Unit) {
                     busy = false
                     onDismiss()
                 } catch (e: Exception) {
+                    AppLog.failure("完美校园", "短信登录", e)
                     busy = false
                     alertMessage = e.userFacingMessage()
                 }

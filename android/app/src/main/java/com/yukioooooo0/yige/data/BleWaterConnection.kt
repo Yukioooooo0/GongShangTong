@@ -359,7 +359,13 @@ class BleWaterConnection(context: Context) {
         if (isClosed) throw AppException("与洗浴设备的连接已断开，请重新连接")
         val chunks = chunkFrame(hexFrame)
         val frameBytes = hexFrame.trim().length / 2
-        if (chunks.size > 1) {
+        // 防刷屏：保活（每 4 秒）与使用中状态轮询（717ms 一轮）的写帧
+        // 成功不逐条记全量日志（首帧/首轮成功与失败在控制器另记）；
+        // 写包失败/超时事件不受影响，照记。
+        val routine = label == "keepConnecting" || label == "查询状态"
+        if (routine) {
+            // 只写不记，落到下方统一写帧。
+        } else if (chunks.size > 1) {
             // 包头（ff+标记+总包数/序号+本包长度）进日志核对分包公式，
             // 不记包数据本身。
             event(
@@ -377,7 +383,7 @@ class BleWaterConnection(context: Context) {
                 }
             }
         }
-        event("写帧 $label 完成（${chunks.size}包）")
+        if (!routine) event("写帧 $label 完成（${chunks.size}包）")
     }
 
     private suspend fun writeChunk(

@@ -67,12 +67,6 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     @Published private(set) var isOpeningValve = false
     @Published private(set) var finishedAmountFen = 0
     @Published private(set) var finishedDurationSeconds = 0
-    /// 最近一次洗浴会话的诊断日志（持久化，App 重启后仍可查看/复制）。
-    /// 只记命令名、帧长度、应答 type/resultcode 与错误，
-    /// 严禁记 R1/R2、totermdata、帧原文与任何凭据/token。
-    @Published private(set) var diagnosticLogText: String =
-        UserDefaults.standard.string(forKey: "bath-diagnostic-log") ?? ""
-
     var dependenciesProvider: ((_ force: Bool) async throws -> BathDependencies)?
 
     var isBusy: Bool {
@@ -124,7 +118,6 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private var keepAliveRunId = 0
     private var keepAliveCount = 0
     private var pollErrorCount = 0
-    private var diagnosticLines: [String] = []
 
     // 后台循环与代次（断开/取消时递增，旧异步流程自动失效）
     private var keepAliveTask: Task<Void, Never>?
@@ -161,6 +154,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 loadError = nil
             } catch let retryError {
                 if retryError.isCancellationSignal { return }
+                logError("加载限额与已绑定设备", retryError)
                 loadError = retryError.userFacingMessage
             }
         }
@@ -183,6 +177,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         applyEffectiveLimit()
         devices = try await deps.client.bathBoundDevices(
             deps.ctx, customerid: customerid)
+        log("加载完成 已绑定设备=\(devices.count)台 限额=\(limit?.maxFareFen ?? 0)分/\(limit?.maxTimeMinutes ?? 0)分钟")
     }
 
     private func fetchDependencies(force: Bool) async throws -> BathDependencies {
@@ -242,6 +237,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         }
         limit = newLimit
         isLocalLimit = true
+        log("保存本地限额 \(newLimit.maxFareFen)分/\(newLimit.maxTimeMinutes)分钟")
         notice = "蓝牙限额已保存到本机"
     }
 
@@ -249,6 +245,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: localLimitKey)
         limit = platformLimit
         isLocalLimit = false
+        log("恢复平台默认限额")
         notice = "已恢复平台默认限额"
     }
 
@@ -307,6 +304,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                     poscode: WanxiaoClient.intFromHex(poscode),
                     customerid: customerid, memo: "", id: "0")
                 try check(gen)
+                log("绑定设备结果码=\(code)")
                 notice = code == 200 ? "该设备已存在，可直接使用" : "绑定成功"
                 if let list = try? await deps.client.bathBoundDevices(
                     deps.ctx, customerid: customerid) {
@@ -314,6 +312,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 }
             }
             // 终端状态：空闲进控制页；自己使用中继续；他人使用中提示并断开。
+            log("终端状态 status=\(auth.status) 绑定=\(bind)")
             if auth.status == 1, !isSelf(auth.terminalCustomerId) {
                 cleanup()
                 phase = .idle
@@ -833,6 +832,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             finishedAmountFen = finalAmountFen
             finishedDurationSeconds = max(
                 0, Int(Date().timeIntervalSince(startedAt)))
+            log("结束使用成功 消费=\(finalAmountFen)分 时长=\(finishedDurationSeconds)秒")
             cleanup()
             phase = .finished
             statusText = ""
@@ -891,11 +891,13 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 customerid: customerid, memo: device.memo,
                 id: device.platformId)
             devices.removeAll { $0.id == device.id }
+            log("删除已绑定设备成功")
             notice = "已删除设备"
             await load()
         } catch let error where error.isCancellationSignal {
             return
         } catch {
+            logError("删除已绑定设备", error)
             errorMessage = error.userFacingMessage
         }
     }
@@ -918,10 +920,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         customerid = ""
         withhold = false
         isOpeningValve = false
-        // 诊断日志含终端码/余额：退出或登录失效即清，不留给下个账号看。
-        diagnosticLines = []
-        diagnosticLogText = ""
-        UserDefaults.standard.removeObject(forKey: "bath-diagnostic-log")
+        // 全量日志不在这里清：它默认关闭、由用户手动开启，
+        // 退出/失效正是要排查的时刻，清空与否由用户在账号页决定。
     }
 
     /// 统一清理：停循环、唤醒等待器（取消信号）、断开外设、清会话密钥。
@@ -985,48 +985,23 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - 诊断日志（最近一次会话，持久化；严禁记密钥/凭据/帧原文）
+    // MARK: - 日志（并入全量日志 AppLog，记录点与原诊断日志一致；
+    // 只记命令名、帧长度、应答 type/resultcode 与错误，
+    // 严禁记 R1/R2、totermdata、帧原文与任何凭据/token）
 
     private func beginDiagnosticSession(termcode: String) {
-        diagnosticLines = []
         keepAliveCount = 0
         pollErrorCount = 0
         log("会话开始 终端码=\(termcode)")
     }
 
     private func log(_ text: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        diagnosticLines.append(
-            "\(formatter.string(from: Date())) \(text)")
-        if diagnosticLines.count > 500 {
-            diagnosticLines.removeFirst(diagnosticLines.count - 500)
-        }
-        diagnosticLogText = diagnosticLines.joined(separator: "\n")
-        UserDefaults.standard.set(
-            diagnosticLogText, forKey: "bath-diagnostic-log")
+        AppLog.shared.log(module: "洗浴蓝牙", action: text, result: "")
     }
 
-    /// 错误进日志：中文文案 + 服务端 retcode（有才记），不记内部英文原文
-    /// 以外的敏感内容；malformed 的内部标签（如命令名）可记，便于定位。
+    /// 错误进日志：结果码 + 中文摘要，脱敏规则见 AppLog.errorSummary。
     private func logError(_ stage: String, _ error: Error) {
-        if error.isCancellationSignal {
-            log("\(stage) 已取消")
-            return
-        }
-        var detail = error.userFacingMessage ?? "操作失败"
-        if let wanxiao = error as? WanxiaoError {
-            switch wanxiao {
-            case .server(let code, _) where !code.isEmpty:
-                detail += " retcode=\(code)"
-            case .malformed(let label):
-                detail += " [\(label)]"
-            default:
-                break
-            }
-        }
-        log("\(stage) 失败：\(detail)")
+        AppLog.shared.logError(module: "洗浴蓝牙", action: stage, error: error)
     }
 
     /// 云端出帧统一入口：记命令名、耗时、帧字节数（不记帧原文），

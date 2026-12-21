@@ -756,6 +756,9 @@ private struct PayWebView: UIViewRepresentable {
             if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
                 return
             }
+            AppLog.shared.log(
+                module: "充值", action: "收银台页面加载",
+                result: "失败 \(nsError.domain) \(nsError.code)")
             parent.onLoadError("付款页面加载失败，请检查网络后关闭本页重试；"
                 + "如已扣款请勿重复充值，先核对校园卡余额")
         }

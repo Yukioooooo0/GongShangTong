@@ -221,7 +221,12 @@ class LeaveClient {
             )
         } catch (e: AuthExpired) {
             // 登录接口本身被跳登录页/返回非 JSON，对用户只说登录失败。
+            AppLog.log("请假", "登录请假平台", "失败：登录接口返回异常")
             throw AppException("请假平台登录失败，请稍后重试")
+        } catch (e: Exception) {
+            // 网络等错误已是中文文案（取消信号由 AppLog 跳过）。
+            AppLog.failure("请假", "登录请假平台", e)
+            throw e
         }
         // Set-Cookie 头名大小写不保证，逐个键大小写不敏感地找。
         for ((name, value) in headers) {
@@ -232,6 +237,7 @@ class LeaveClient {
         }
         val code = asInt(res.opt("code"))
         if (code == 1001) {
+            AppLog.log("请假", "登录请假平台", "失败：需先修改密码（结果码=1001）")
             jwt = null
             throw AppException("请假平台要求先修改密码，请到网页端登录改密后再用")
         }
@@ -246,6 +252,10 @@ class LeaveClient {
             ) {
                 throw AppException("请假账号或密码不正确，请到首页右上角账号页更新")
             }
+            AppLog.log(
+                "请假", "登录请假平台",
+                "失败：${if (msg.containsChinese()) msg else "服务端拒绝"}（结果码=$code）",
+            )
             // 只透传服务端中文 msg，英文原文不露。
             throw AppException(
                 if (msg.containsChinese()) msg else "请假平台登录失败，请稍后重试"
@@ -254,6 +264,7 @@ class LeaveClient {
         jwt = token
         loggedInStudentId = credential.studentId
         loginAtMillis = System.currentTimeMillis()
+        AppLog.success("请假", "登录请假平台", "结果码=200")
     }
 
     /**
@@ -279,7 +290,11 @@ class LeaveClient {
                 return@withLock businessCall(path, params)
             } catch (e: AuthExpired) {
                 relogins += 1
-                if (relogins > 3) throw authExpiredForUser(e)
+                if (relogins > 3) {
+                    AppLog.log("请假", "静默重登", "失败：重试 3 次仍登录失效")
+                    throw authExpiredForUser(e)
+                }
+                AppLog.log("请假", "登录失效", "静默重登重试（第 $relogins 次）")
                 delay(500)
                 login(credential)
             }
@@ -311,6 +326,10 @@ class LeaveClient {
         ) {
             throw AuthExpired(msg.ifEmpty { null })
         }
+        AppLog.log(
+            "请假", "请求 $path",
+            "失败：${if (msg.containsChinese()) msg else "服务端拒绝"}（结果码=$code）",
+        )
         // 只透传服务端中文 msg；不含中文（含内部标记）换通用中文，不带错误码。
         throw AppException(if (msg.containsChinese()) msg else "请求失败，请稍后重试")
     }
