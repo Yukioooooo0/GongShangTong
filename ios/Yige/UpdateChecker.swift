@@ -1,0 +1,153 @@
+import SwiftUI
+
+/// 可用更新：来自更新源 version.json 的 ios 字段。
+struct UpdateInfo: Identifiable {
+    let version: String
+    let build: Int
+    let ipaURL: URL
+    let notes: String
+
+    var id: Int { build }
+}
+
+/// 内置更新检查。
+///
+/// 更新源是公开仓库 GongShangTong 的 version.json，只读 ios 字段；
+/// 以 build（CURRENT_PROJECT_VERSION）大小判断是否有新版，
+/// version 只用于展示。检查失败一律由调用方决定静默还是中文提示，
+/// 这里不把任何英文错误带到界面上。
+enum UpdateService {
+    private static let versionURL = URL(
+        string: "https://raw.githubusercontent.com/Yukioooooo0/GongShangTong/main/version.json")!
+    private static let lastCheckKey = "update-last-check-at"
+    /// 已「跳过此版本」的 build 号；静默检查不再提醒它及更低版本。
+    private static let skippedBuildKey = "update-skipped-build"
+
+    /// 当前版本号（MARKETING_VERSION），读不到时不展示假版本。
+    static var currentVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+    }
+
+    /// 当前构建号（CURRENT_PROJECT_VERSION）。
+    static var currentBuild: Int {
+        Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "") ?? 0
+    }
+
+    private struct Payload: Decodable {
+        struct IOS: Decodable {
+            let version: String
+            let build: Int
+            let ipaUrl: String
+            let notes: String?
+        }
+        let ios: IOS
+    }
+
+    /// 拉取更新源；有新版返回 UpdateInfo，已是最新返回 nil，失败抛错。
+    /// 这里不要过滤已跳过的版本：账号页手动检查即使跳过过也要弹窗，
+    /// 跳过过滤只做在启动静默检查里。
+    static func fetchUpdate() async throws -> UpdateInfo? {
+        var request = URLRequest(url: versionURL)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        let ios = try JSONDecoder().decode(Payload.self, from: data).ios
+        guard ios.build > currentBuild else { return nil }
+        // 只打开 https 下载链接，链接不合法按检查失败处理。
+        guard let url = URL(string: ios.ipaUrl), url.scheme == "https" else {
+            throw URLError(.badURL)
+        }
+        return UpdateInfo(version: ios.version, build: ios.build,
+                          ipaURL: url, notes: ios.notes ?? "")
+    }
+
+    /// 启动静默检查：每天最多一次，失败完全静默（返回 nil）。
+    /// 已「跳过此版本」的 build 不再提醒，出更高 build 才提醒。
+    static func checkSilentlyIfDue() async -> UpdateInfo? {
+        let defaults = UserDefaults.standard
+        if let last = defaults.object(forKey: lastCheckKey) as? Date,
+           Calendar.current.isDateInToday(last) {
+            return nil
+        }
+        // 先记时间再请求：失败当天也不反复重试打扰。
+        defaults.set(Date(), forKey: lastCheckKey)
+        do {
+            guard let update = try await fetchUpdate() else { return nil }
+            // 没跳过过时 integer 返回 0，任何新版 build 都大于它，正常提醒。
+            guard update.build > defaults.integer(forKey: skippedBuildKey) else {
+                return nil
+            }
+            return update
+        } catch {
+            return nil
+        }
+    }
+
+    /// 手动检查同样记入当天已检查，避免随后启动又重复弹窗。
+    static func markCheckedToday() {
+        UserDefaults.standard.set(Date(), forKey: lastCheckKey)
+    }
+
+    /// 「跳过本次更新」：清掉当天已检查记录，下次启动静默检查
+    /// 会重新拉取并再次提醒，不被每天一次的节流挡住。
+    static func skipThisTime() {
+        UserDefaults.standard.removeObject(forKey: lastCheckKey)
+    }
+
+    /// 「跳过此版本」：记住该 build，之后启动静默检查不再提醒
+    /// 这个版本，出更高 build 再提醒；账号页手动检查不受影响。
+    static func skipVersion(build: Int) {
+        UserDefaults.standard.set(build, forKey: skippedBuildKey)
+    }
+}
+
+/// 新版弹窗：居中 .alert，与现有确认弹窗一致。
+/// 三个选项：「立即更新」打开下载链接；「跳过本次更新」下次启动
+/// 再提醒；「跳过此版本」这个 build 不再静默提醒（手动检查仍弹窗）。
+/// 文案如实说明：点「立即更新」只是打开下载链接，
+/// 下载后要用签名工具安装，不假装能直接在 App 内升级。
+private struct UpdateAlertModifier: ViewModifier {
+    @Binding var update: UpdateInfo?
+    @Environment(\.openURL) private var openURL
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "发现新版本 \(update?.version ?? "")",
+            isPresented: Binding(
+                get: { update != nil },
+                set: { if !$0 { update = nil } })
+        ) {
+            // 三个按钮常驻（不随 update 变 nil 而消失），关弹窗动画中不闪空。
+            Button("立即更新") {
+                if let info = update { openURL(info.ipaURL) }
+            }
+            // 跳过本次是原「稍后」的替代，作 cancel：无障碍退出手势也走它，
+            // 只推迟到下次启动，不会误跳过整个版本。
+            Button("跳过本次更新", role: .cancel) {
+                UpdateService.skipThisTime()
+            }
+            Button("跳过此版本") {
+                if let info = update { UpdateService.skipVersion(build: info.build) }
+            }
+        } message: {
+            if let info = update {
+                Text(message(for: info))
+            }
+        }
+    }
+
+    private func message(for info: UpdateInfo) -> String {
+        let notes = info.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let howTo = "点击「立即更新」会打开下载链接，下载后请用签名工具安装新版。"
+        return notes.isEmpty ? howTo : "\(notes)\n\n\(howTo)"
+    }
+}
+
+extension View {
+    func updateAlert(item: Binding<UpdateInfo?>) -> some View {
+        modifier(UpdateAlertModifier(update: item))
+    }
+}

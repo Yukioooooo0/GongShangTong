@@ -1,0 +1,394 @@
+import Foundation
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var account: Account?
+    @Published var balance: CardBalance?
+    @Published var elec: ElecData?
+    @Published var drinkingWater: DrinkingWater?
+    @Published var isRefreshing = false
+    @Published var errorMessage: String?
+    @Published var lastUpdated: Date?
+
+    // 智慧用水 · 热水开阀
+    @Published var hotWaterInfo: HotWaterInfo?
+    @Published var hotWaterSession: HotWaterSession?   // 非 nil = 使用中
+    @Published var isHotWaterBusy = false               // 开阀/关阀/保存限额中
+    @Published var isLoadingHotWater = false
+    @Published var hotWaterError: String?
+    @Published var hotWaterNotice: String?              // 结束/关阀成功提示
+    private var waterContext: WanxiaoClient.WaterH5Context?
+    private var hotWaterPollTask: Task<Void, Never>?
+    private static let hotWaterSessionKey = "hot-water-session"
+
+    // 请假平台
+    @Published var hasLeaveCredential = false
+    @Published var leaveStudent: LeaveStudent?
+    @Published var leaveRecords: [LeaveRecord] = []
+    @Published var eliminateRecords: [EliminateRecord] = []
+    @Published var leaveError: String?
+    @Published var isLoadingLeave = false
+    private let leaveClient = LeaveClient()
+    // 刷新串行化：并发调用共享同一个任务，避免互相取消报 cancelled。
+    private var refreshTask: Task<Void, Never>?
+    private var leaveRefreshTask: Task<Void, Never>?
+
+    init() {
+        account = KeychainStore.load()
+        hasLeaveCredential = KeychainStore.loadLeaveCredential() != nil
+    }
+
+    var isLoggedIn: Bool { account != nil }
+
+    func logout() {
+        KeychainStore.clear()
+        account = nil
+        balance = nil
+        elec = nil
+        drinkingWater = nil
+        hotWaterPollTask?.cancel()
+        hotWaterPollTask = nil
+        hotWaterInfo = nil
+        hotWaterSession = nil
+        hotWaterError = nil
+        hotWaterNotice = nil
+        waterContext = nil
+        UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
+    }
+
+    // MARK: - 热水开阀
+
+    /// 拿（或复用）智慧用水 H5 票据；force 时重新 entrance。
+    private func ensureWaterContext(force: Bool = false)
+        async throws -> WanxiaoClient.WaterH5Context {
+        if !force, let waterContext { return waterContext }
+        guard let account else {
+            throw WanxiaoError.server(code: "", message: "请先登录完美校园")
+        }
+        let client = WanxiaoClient(session: account.session, key: account.key)
+        let ctx = try await client.waterContext(account: account)
+        waterContext = ctx
+        return ctx
+    }
+
+    private var hotWaterClient: WanxiaoClient {
+        WanxiaoClient(session: account?.session, key: account?.key)
+    }
+
+    /// 加载热水余额/限额；若有未结束的开阀会话（App 被杀后重进），恢复轮询。
+    func loadHotWater() async {
+        guard account != nil, !isLoadingHotWater else { return }
+        isLoadingHotWater = true
+        defer { isLoadingHotWater = false }
+        do {
+            let ctx = try await ensureWaterContext()
+            hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
+            hotWaterError = nil
+        } catch let error where error.isCancellationSignal {
+            return
+        } catch {
+            // 票据可能过期：重新 entrance 再试一次。
+            do {
+                let ctx = try await ensureWaterContext(force: true)
+                hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
+                hotWaterError = nil
+            } catch let retryError where retryError.isCancellationSignal {
+                return
+            } catch {
+                hotWaterError = error.userFacingMessage
+            }
+        }
+        restoreHotWaterSessionIfNeeded()
+    }
+
+    private func restoreHotWaterSessionIfNeeded() {
+        guard hotWaterSession == nil,
+              let data = UserDefaults.standard.data(forKey: Self.hotWaterSessionKey),
+              let saved = try? JSONDecoder().decode(HotWaterSession.self, from: data)
+        else { return }
+        hotWaterSession = saved
+        startHotWaterPolling()
+    }
+
+    private func persistHotWaterSession() {
+        if let hotWaterSession,
+           let data = try? JSONEncoder().encode(hotWaterSession) {
+            UserDefaults.standard.set(data, forKey: Self.hotWaterSessionKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
+        }
+    }
+
+    /// 开阀（真实出水扣费）：termcode 与 qrContent 二选一。
+    func openHotWater(termcode: String?, qrContent: String?) async throws {
+        guard !isHotWaterBusy, hotWaterSession == nil else { return }
+        guard let limit = hotWaterInfo?.limit, limit.isSet else {
+            throw WanxiaoError.server(code: "", message: "请先设置热水单次限额")
+        }
+        isHotWaterBusy = true
+        defer { isHotWaterBusy = false }
+        let ctx = try await ensureWaterContext()
+        let session = try await hotWaterClient.openHotWaterValve(
+            ctx, termcode: termcode, qrContent: qrContent, limit: limit)
+        hotWaterSession = session
+        hotWaterNotice = nil
+        hotWaterError = nil
+        persistHotWaterSession()
+        startHotWaterPolling()
+    }
+
+    /// 使用中每 5 秒轮询；自动结束（到限时/限费/异常）时清会话并提示。
+    private func startHotWaterPolling() {
+        hotWaterPollTask?.cancel()
+        hotWaterPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled,
+                      let session = self.hotWaterSession else { return }
+                do {
+                    let ctx = try await self.ensureWaterContext()
+                    let status = try await self.hotWaterClient
+                        .pollHotWaterValve(ctx, session: session)
+                    if !status.isRunning {
+                        self.finishHotWater(
+                            notice: "用水已结束，扣费稍后在消费明细中查询")
+                        return
+                    }
+                } catch let error where error.isCancellationSignal {
+                    return
+                } catch {
+                    // 轮询失败不中断使用中状态，下一轮再试；
+                    // 票据过期时下轮 ensure 会复用旧票据，强制刷新一次。
+                    self.waterContext = nil
+                }
+            }
+        }
+    }
+
+    private func finishHotWater(notice: String) {
+        hotWaterPollTask?.cancel()
+        hotWaterPollTask = nil
+        hotWaterSession = nil
+        hotWaterNotice = notice
+        persistHotWaterSession()
+        Task { await loadHotWater() }
+    }
+
+    /// 结束用水（关阀 + 轮询确认）。
+    func closeHotWater() async throws {
+        guard let session = hotWaterSession, !isHotWaterBusy else { return }
+        isHotWaterBusy = true
+        defer { isHotWaterBusy = false }
+        let ctx = try await ensureWaterContext()
+        try await hotWaterClient.closeHotWaterValve(ctx, session: session)
+        finishHotWater(notice: "关阀成功，您的用水信息请稍后在消费明细中查询")
+    }
+
+    /// 保存热水限额后刷新余额/限额展示。
+    func saveHotWaterLimit(_ limit: HotWaterLimit) async throws {
+        guard !isHotWaterBusy else { return }
+        isHotWaterBusy = true
+        defer { isHotWaterBusy = false }
+        let ctx = try await ensureWaterContext()
+        try await hotWaterClient.saveHotWaterLimit(ctx, limit: limit)
+        hotWaterInfo = try await hotWaterClient.hotWaterInfo(ctx)
+    }
+
+    /// 刷新全部数据；并发调用共享同一任务（不互相取消），
+    /// session 失效时先 token 静默重登再重试一次。
+    func refresh() async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        let task = Task { await self.performRefresh() }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+    }
+
+    private func performRefresh() async {
+        guard var acc = account, !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+        do {
+            try await loadAll(account: acc)
+        } catch let error where error.isCancellationSignal {
+            // 取消是内部信号：不显示横幅、不触发重登。
+            return
+        } catch {
+            // 静默重登后重试
+            let client = WanxiaoClient()
+            if (try? await client.relogin(account: &acc)) == true {
+                account = acc
+                KeychainStore.save(acc)
+                do {
+                    try await loadAll(account: acc)
+                    errorMessage = nil
+                    return
+                } catch let retryError where retryError.isCancellationSignal {
+                    return
+                } catch {
+                    errorMessage = error.userFacingMessage
+                    return
+                }
+            }
+            // 重登过程被取消时也不把原错误弹成横幅。
+            if Task.isCancelled { return }
+            errorMessage = error.userFacingMessage
+        }
+    }
+
+    private func loadAll(account acc: Account) async throws {
+        let client = WanxiaoClient(session: acc.session, key: acc.key)
+        let (bal, outid) = try await client.queryBalance(account: acc)
+        balance = bal
+        if !outid.isEmpty, var updated = account {
+            updated.outid = outid
+            account = updated
+            KeychainStore.save(updated)
+        }
+        // 水电与饮用水任一失败不拖垮整页，错误单独提示。
+        var firstError: Error?
+        do { elec = try await client.fetchElec(account: acc) }
+        catch let error where error.isCancellationSignal { /* 取消不提示 */ }
+        catch { firstError = error }
+        do { drinkingWater = try await client.fetchDrinkingWater(account: acc) }
+        catch let error where error.isCancellationSignal { /* 取消不提示 */ }
+        catch { if firstError == nil { firstError = error } }
+        lastUpdated = Date()
+        if let firstError { throw firstError }
+        errorMessage = nil
+    }
+
+    // MARK: - 请假平台
+
+    /// 账号页增删请假账号后同步标记；无账号时清空请假数据。
+    func syncLeaveCredentialFlag() {
+        hasLeaveCredential = KeychainStore.loadLeaveCredential() != nil
+        if !hasLeaveCredential {
+            leaveStudent = nil
+            leaveRecords = []
+            eliminateRecords = []
+            leaveError = nil
+        }
+    }
+
+    /// 待销假的记录（examinationstate 为 null）。
+    var waitingEliminateRecords: [EliminateRecord] {
+        eliminateRecords.filter { $0.isWaiting }
+    }
+
+    func eliminateRecord(forLeaveId id: String) -> EliminateRecord? {
+        eliminateRecords.first { $0.id == id }
+    }
+
+    /// 并发调用共享同一刷新任务，避免互相取消报 cancelled。
+    func refreshLeave() async {
+        if let leaveRefreshTask {
+            await leaveRefreshTask.value
+            return
+        }
+        let task = Task { await self.performRefreshLeave() }
+        leaveRefreshTask = task
+        await task.value
+        leaveRefreshTask = nil
+    }
+
+    private func performRefreshLeave() async {
+        syncLeaveCredentialFlag()
+        guard let credential = KeychainStore.loadLeaveCredential(),
+              !isLoadingLeave else { return }
+        isLoadingLeave = true
+        defer { isLoadingLeave = false }
+        do {
+            let student = try await leaveClient.studentInfo(credential: credential)
+            leaveStudent = student
+            leaveRecords = try await leaveClient.list(
+                credential: credential, xqId: student.xqId)
+            leaveError = nil
+            // 销假列表失败不拖垮请假页（保留旧数据，不弹横幅）。
+            if let eliminates = try? await leaveClient.eliminateList(
+                credential: credential, xqId: student.xqId) {
+                eliminateRecords = eliminates
+            }
+            // 状态变化通知 + Live Activity 同步。
+            await LeaveNotifier.process(records: leaveRecords)
+        } catch let error where error.isCancellationSignal {
+            return
+        } catch {
+            leaveError = error.userFacingMessage
+        }
+    }
+
+    func leaveDetail(id: String) async throws -> LeaveDetail {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        return try await leaveClient.detail(credential: credential, id: id)
+    }
+
+    func submitLeave(_ submission: LeaveSubmission) async throws {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        try await leaveClient.submit(credential: credential, submission)
+        await refreshLeave()
+        // 提交成功：请求通知权限（开着提醒时）、启动灵动岛、排后台刷新。
+        if LeaveNotifier.reminderEnabled {
+            LeaveNotifier.requestAuthorization()
+            LeaveNotifier.scheduleBackgroundRefresh()
+        }
+        // 刚提交的是最新一条审批中记录（列表按提交时间倒序取第一条 pending）。
+        if let latest = leaveRecords.first(where: { $0.isPending }) {
+            LeaveNotifier.startLiveActivity(for: latest)
+        }
+    }
+
+    func revokeLeave(id: String) async throws {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        try await leaveClient.revoke(credential: credential, id: id)
+        await refreshLeave()
+    }
+
+    // MARK: - 销假
+
+    func eliminateDetail(id: String, waiting: Bool) async throws -> EliminateDetail {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        if waiting {
+            return try await leaveClient.eliminateWaitingDetail(
+                credential: credential, id: id)
+        }
+        return try await leaveClient.eliminateDetail(
+            credential: credential, id: id)
+    }
+
+    func submitEliminate(qjid: String) async throws {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        try await leaveClient.submitEliminate(credential: credential, qjid: qjid)
+        await refreshLeave()
+    }
+
+    func revokeEliminate(xjid: String) async throws {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        try await leaveClient.revokeEliminate(credential: credential, xjid: xjid)
+        await refreshLeave()
+    }
+
+    func resubmitEliminate(xjid: String, qjid: String) async throws {
+        guard let credential = KeychainStore.loadLeaveCredential() else {
+            throw LeaveError.noCredential
+        }
+        try await leaveClient.resubmitEliminate(
+            credential: credential, xjid: xjid, qjid: qjid)
+        await refreshLeave()
+    }
+}

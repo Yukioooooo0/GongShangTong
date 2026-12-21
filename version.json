@@ -1,0 +1,14 @@
+{
+  "android": {
+    "versionCode": 2,
+    "versionName": "1.1.0",
+    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.1.0/app-debug.apk",
+    "notes": "新增内置更新检查：启动自动检查、账号页手动检查，安卓 App 内下载安装。"
+  },
+  "ios": {
+    "version": "1.1.0",
+    "build": 2,
+    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.1.0/Yige-unsigned.ipa",
+    "notes": "新增内置更新检查：启动自动检查、账号页手动检查，点更新打开下载链接。"
+  }
+}

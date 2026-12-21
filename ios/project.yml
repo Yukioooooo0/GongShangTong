@@ -1,0 +1,87 @@
+name: Yige
+options:
+  minimumXcodeGenVersion: 2.38.0
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5"
+    TARGETED_DEVICE_FAMILY: "1"
+    # 版本号单点维护：主 App 与 Widget Extension 共同继承，保持一致。
+    # 每发一版 CURRENT_PROJECT_VERSION 必须 +1（更新检查靠它比大小），
+    # MARKETING_VERSION 按语义化版本递增。详见 README「版本与更新」。
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "2"
+targets:
+  Yige:
+    type: application
+    platform: iOS
+    sources:
+      - path: Yige
+      - path: Shared
+    dependencies:
+      - target: YigeWidgets
+        embed: true
+    entitlements:
+      path: Yige.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.yukioooooo0.yige
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 工商通
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        CFBundleIdentifier: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: "$(PRODUCT_NAME)"
+        CFBundlePackageType: APPL
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        LSRequiresIPhoneOS: true
+        NSAppTransportSecurity:
+          NSExceptionDomains:
+            221.176.144.130:
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+        NSSupportsLiveActivities: true
+        NSCameraUsageDescription: 扫码打开热水设备时需要使用相机扫描设备二维码
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.yukioooooo0.yige.leave-refresh
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yukioooooo0.yige
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  YigeWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: YigeWidgets
+      - path: Shared
+    entitlements:
+      path: YigeWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.yukioooooo0.yige
+    info:
+      path: YigeWidgets-Info.plist
+      properties:
+        CFBundleDisplayName: 工商通
+        CFBundleExecutable: "$(EXECUTABLE_NAME)"
+        CFBundleIdentifier: "$(PRODUCT_BUNDLE_IDENTIFIER)"
+        CFBundleInfoDictionaryVersion: "6.0"
+        CFBundleName: "$(PRODUCT_NAME)"
+        CFBundlePackageType: XPC!
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.yukioooooo0.yige.widgets

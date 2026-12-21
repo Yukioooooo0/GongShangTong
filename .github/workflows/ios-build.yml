@@ -1,0 +1,45 @@
+name: iOS build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-build.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-build.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build for iOS Simulator
+        run: xcodebuild -project Yige.xcodeproj -scheme Yige -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Build unsigned iOS app
+        run: xcodebuild -project Yige.xcodeproj -scheme Yige -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build/DeviceDerivedData CODE_SIGNING_ALLOWED=NO build
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          ditto build/DeviceDerivedData/Build/Products/Release-iphoneos/Yige.app build/Payload/Yige.app
+          ditto -c -k --sequesterRsrc --keepParent build/Payload build/Yige-unsigned.ipa
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yige-unsigned-ipa
+          path: ios/build/Yige-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
