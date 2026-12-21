@@ -359,7 +359,7 @@ final class WanxiaoClient {
                 break
             }
         }
-        return raw.compactMap { item in
+        return raw.compactMap { item -> RechargeGateway? in
             let gatewayId = Self.asString(item["gateway_id"])
             guard !gatewayId.isEmpty else { return nil }
             if Self.asBool(item["gateway_disable"]) == true { return nil }

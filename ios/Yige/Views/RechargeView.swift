@@ -766,7 +766,7 @@ private struct PayWebView: UIViewRepresentable {
                      initiatedByFrame frame: WKFrameInfo,
                      completionHandler: @escaping () -> Void) {
             presentJSAlert(title: nil, message: message,
-                           actions: [("好", .default)]) {
+                           actions: [("好", .default)]) { _ in
                 completionHandler()
             }
         }
