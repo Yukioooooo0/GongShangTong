@@ -10,8 +10,8 @@ settings:
     # 版本号单点维护：主 App 与 Widget Extension 共同继承，保持一致。
     # 每发一版 CURRENT_PROJECT_VERSION 必须 +1（更新检查靠它比大小），
     # MARKETING_VERSION 按语义化版本递增。详见 README「版本与更新」。
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "3"
 targets:
   Yige:
     type: application

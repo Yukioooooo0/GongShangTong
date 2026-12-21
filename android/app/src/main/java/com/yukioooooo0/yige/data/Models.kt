@@ -171,6 +171,8 @@ data class LeaveRecord(
 ) {
     val typeText: String get() = if (type == 1) "事假" else "病假"
     val isPending: Boolean get() = state == -1 || state == 0
+    /** 已同意（已通过）：state >= 3。已撤销（1）/被驳回（2）/审批中都不算。 */
+    val isApproved: Boolean get() = state >= 3
     val stateText: String
         get() = when {
             state == -1 -> "审批中"

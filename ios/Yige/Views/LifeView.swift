@@ -159,42 +159,10 @@ struct LifeView: View {
                     .font(.caption)
                     .foregroundStyle(Tokens.textTertiary)
             }
-            // 最近记录明细：今日升数由哪几次接水累加，一眼可核对。
-            let recent = Array(water.records.sorted { $0.time > $1.time }.prefix(5))
-            if !recent.isEmpty {
-                Divider().overlay(Tokens.hairline)
-                ForEach(Array(recent.enumerated()), id: \.offset) { _, r in
-                    HStack(spacing: 8) {
-                        Text(String(r.time.dropFirst(5).prefix(11)))
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(Tokens.textSecondary)
-                        Text(r.place)
-                            .font(.caption)
-                            .foregroundStyle(Tokens.textTertiary)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(r.liters.map { Self.litersText($0) } ?? "计时")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(Tokens.textPrimary)
-                        Text(String(format: "¥%.2f", r.fare))
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(Tokens.textSecondary)
-                    }
-                }
-            }
+            // 只显示汇总，不列最近消费明细（records 仅作汇总计算的数据源）。
         }
         .padding(16)
         .yigeCard()
-    }
-
-    /// 升数文案：不足 1 升显示毫升，避免 0.2 L 这种看不出量级的数。
-    private static func litersText(_ liters: Double) -> String {
-        liters < 1
-            ? String(format: "%.0f mL", liters * 1000)
-            : String(format: "%.2f L", liters)
     }
 
     private func stat(value: String, label: String) -> some View {

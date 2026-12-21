@@ -51,6 +51,7 @@ import com.yukioooooo0.yige.ui.LoginPromptCard
 import com.yukioooooo0.yige.ui.StatusChip
 import com.yukioooooo0.yige.ui.YigeCard
 import com.yukioooooo0.yige.ui.formatMoney
+import com.yukioooooo0.yige.ui.shortDate
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -155,6 +156,7 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
     // 在组合顶层读取状态，保证变化触发重组（LazyColumn DSL 内的读取不一定被追踪）。
     val loggedIn = state.isLoggedIn
     val errorMessage = state.errorMessage
+    val leaveNotice = homeLeaveNotice(state.leaveRecords)
 
     PullToRefreshBox(
         isRefreshing = state.isRefreshing || state.isLoadingHotWater || state.isLoadingLeave,
@@ -187,7 +189,10 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
                     )
                 }
             }
-            item { LeaveStrip(state) }
+            // 请假通知条只在有符合条件的申请时出现（无则整条不显示，不占间距）。
+            leaveNotice?.let { record ->
+                item { LeaveStrip(record) }
+            }
             item { TimelinePlaceholder() }
         }
     }
@@ -339,18 +344,43 @@ private fun MeterRow(icon: ImageVector, title: String, value: String, low: Boole
     }
 }
 
-/** 请假小条：最近一条审批中的请假，没有则最近一条；未添加账号保持占位文案。 */
-@Composable
-private fun LeaveStrip(state: AppState) {
-    val t = LocalTokens.current
-    val highlighted: LeaveRecord? =
-        state.leaveRecords.firstOrNull { it.isPending } ?: state.leaveRecords.firstOrNull()
-    val text = when {
-        !state.hasLeaveCredential -> "添加请假账号后，这里显示请假状态"
-        highlighted == null ->
-            if (state.isLoadingLeave) "正在加载请假记录…" else "本学期暂无请假记录"
-        else -> "${highlighted.typeText} · ${highlighted.beginTime} 开始"
+/**
+ * 首页请假通知条要显示的那一条：只认最近 7 天内、已同意（已通过）且还没到期
+ * （结束时间未过）的申请；已撤销/被驳回/审批中/已过期都不显示，无符合的整条不出现。
+ * 「最近 7 天」按请假区间与 [现在-7天, 现在+7天] 相交算（结合未到期，等价于
+ * 开始时间不晚于 7 天后且结束时间未过）：正在请假中的、7 天内开始的都显示，
+ * 更远的将来请假临近时再出现。多条符合时取开始最早的一条（进行中的优先于将来的）。
+ * 时间解析不出的记录无法确认未到期，不显示。请假页列表不受此过滤影响。
+ */
+private fun homeLeaveNotice(records: List<LeaveRecord>): LeaveRecord? {
+    val now = System.currentTimeMillis()
+    val windowEnd = now + 7L * 24 * 60 * 60 * 1000
+    return records
+        .filter { it.isApproved }
+        .mapNotNull { record ->
+            val begin = parseLeaveMillis(record.beginTime) ?: return@mapNotNull null
+            val end = parseLeaveMillis(record.endTime) ?: return@mapNotNull null
+            if (end > now && begin <= windowEnd) record to begin else null
+        }
+        .minByOrNull { it.second }
+        ?.first
+}
+
+/** 请假时间 "yyyy-MM-dd HH:mm:ss"（容忍无秒/只有日期）；解析不出返回 null。 */
+private fun parseLeaveMillis(text: String): Long? {
+    for (pattern in listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd")) {
+        val format = SimpleDateFormat(pattern, Locale.US)
+        format.isLenient = false
+        val parsed = runCatching { format.parse(text)?.time }.getOrNull()
+        if (parsed != null) return parsed
     }
+    return null
+}
+
+/** 请假通知条：只显示 homeLeaveNotice 选出的那一条已通过、未到期的申请。 */
+@Composable
+private fun LeaveStrip(record: LeaveRecord) {
+    val t = LocalTokens.current
     YigeCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
@@ -364,12 +394,14 @@ private fun LeaveStrip(state: AppState) {
                     fontWeight = FontWeight.SemiBold,
                 )
                 Spacer(Modifier.height(2.dp))
-                Text(text, color = t.textSecondary, fontSize = 13.sp)
+                Text(
+                    "${record.typeText} · ${shortDate(record.beginTime)} — " +
+                        shortDate(record.endTime),
+                    color = t.textSecondary, fontSize = 13.sp,
+                )
             }
-            if (highlighted != null) {
-                Spacer(Modifier.width(8.dp))
-                StatusChip(highlighted.stateText, leaveStateColor(highlighted.state))
-            }
+            Spacer(Modifier.width(8.dp))
+            StatusChip(record.stateText, leaveStateColor(record.state))
         }
     }
 }

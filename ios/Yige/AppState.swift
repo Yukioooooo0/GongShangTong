@@ -17,9 +17,24 @@ final class AppState: ObservableObject {
     @Published var isLoadingHotWater = false
     @Published var hotWaterError: String?
     @Published var hotWaterNotice: String?              // 结束/关阀成功提示
+    /// 热水 6 位终端码：首页折叠行与生活页共用同一份，改动即持久化到
+    /// UserDefaults（设备上的公开编号，非凭据，不进 Keychain）。
+    /// 部分输入也保存，下次打开原样填回；清空则删掉保存值。
+    @Published var hotWaterTermcode = "" {
+        didSet {
+            if hotWaterTermcode.isEmpty {
+                UserDefaults.standard.removeObject(
+                    forKey: Self.hotWaterTermcodeKey)
+            } else {
+                UserDefaults.standard.set(
+                    hotWaterTermcode, forKey: Self.hotWaterTermcodeKey)
+            }
+        }
+    }
     private var waterContext: WanxiaoClient.WaterH5Context?
     private var hotWaterPollTask: Task<Void, Never>?
     private static let hotWaterSessionKey = "hot-water-session"
+    private static let hotWaterTermcodeKey = "hot-water-termcode"
 
     // 请假平台
     @Published var hasLeaveCredential = false
@@ -36,6 +51,11 @@ final class AppState: ObservableObject {
     init() {
         account = KeychainStore.load()
         hasLeaveCredential = KeychainStore.loadLeaveCredential() != nil
+        // 恢复上次保存的终端码（只认数字、最多 6 位，防旧数据脏值）。
+        let savedTermcode = UserDefaults.standard.string(
+            forKey: Self.hotWaterTermcodeKey) ?? ""
+        hotWaterTermcode = String(
+            savedTermcode.filter { $0.isASCII && $0.isNumber }.prefix(6))
     }
 
     var isLoggedIn: Bool { account != nil }

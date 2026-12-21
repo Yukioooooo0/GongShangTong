@@ -5,7 +5,9 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +18,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -36,9 +40,22 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -83,7 +100,7 @@ fun HotWaterCard(state: AppState, collapsible: Boolean) {
     var expanded by remember { mutableStateOf(false) }
     val isExpanded = !collapsible || expanded
 
-    var termcode by remember { mutableStateOf("") }
+    // 终端码在 AppState 统一持有并持久化，首页折叠行与生活页共用同一保存值。
     var pendingOpen by remember { mutableStateOf<PendingOpen?>(null) }
     var alertMessage by remember { mutableStateOf<String?>(null) }
     var showLimitEditor by remember { mutableStateOf(false) }
@@ -214,10 +231,12 @@ fun HotWaterCard(state: AppState, collapsible: Boolean) {
                 } else {
                     IdleView(
                         state = state,
-                        termcode = termcode,
-                        onTermcodeChange = { termcode = digitsOnly(it, 6) },
+                        termcode = state.hotWaterTermcode,
+                        onTermcodeChange = { state.updateHotWaterTermcode(it) },
                         onScan = { startScan() },
-                        onOpenClick = { pendingOpen = PendingOpen.Termcode(termcode) },
+                        onOpenClick = {
+                            pendingOpen = PendingOpen.Termcode(state.hotWaterTermcode)
+                        },
                         showLimitEditor = showLimitEditor,
                         onShowLimitEditor = { info ->
                             limitFareText = "%.2f".format(info.limit.maxFareFen / 100.0)
@@ -281,10 +300,9 @@ fun HotWaterCard(state: AppState, collapsible: Boolean) {
                 scope.launch {
                     try {
                         when (pending) {
-                            is PendingOpen.Termcode -> {
+                            // 开阀成功不清终端码：已持久化保存，下次直接用。
+                            is PendingOpen.Termcode ->
                                 state.openHotWater(termcode = pending.code, qrContent = null)
-                                termcode = ""
-                            }
                             is PendingOpen.Scan ->
                                 state.openHotWater(termcode = null, qrContent = pending.content)
                         }
@@ -343,6 +361,13 @@ private fun IdleView(
 ) {
     val t = LocalTokens.current
     val info = state.hotWaterInfo
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    // 点开阀/扫码/保存/取消前先收键盘，避免键盘盖住确认弹窗或残留不退。
+    fun dismissKeyboard() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
     when {
         info != null -> {
             Row {
@@ -407,7 +432,10 @@ private fun IdleView(
                                 .weight(1f)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(t.background)
-                                .clickable { onCancelLimitEditor() }
+                                .clickable {
+                                    dismissKeyboard()
+                                    onCancelLimitEditor()
+                                }
                                 .padding(vertical = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -419,19 +447,19 @@ private fun IdleView(
                         text = if (state.isHotWaterBusy) "保存中…" else "保存限额",
                         enabled = limitInputValid && !state.isHotWaterBusy,
                         modifier = Modifier.weight(1f),
-                        onClick = onSaveLimit,
+                        onClick = {
+                            dismissKeyboard()
+                            onSaveLimit()
+                        },
                     )
                 }
             } else {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    YigeTextField(
-                        value = termcode,
-                        onValueChange = onTermcodeChange,
-                        placeholder = "6 位终端码",
+                    TermcodeBoxes(
+                        code = termcode,
+                        enabled = !state.isHotWaterBusy,
+                        onCodeChange = onTermcodeChange,
                         modifier = Modifier.weight(1f),
-                        textAlignCenter = true,
-                        fontSize = 20,
-                        fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.width(10.dp))
                     Box(
@@ -439,7 +467,10 @@ private fun IdleView(
                             .size(56.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(t.primary.copy(alpha = 0.10f))
-                            .clickable(enabled = !state.isHotWaterBusy) { onScan() },
+                            .clickable(enabled = !state.isHotWaterBusy) {
+                                dismissKeyboard()
+                                onScan()
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -453,18 +484,24 @@ private fun IdleView(
                 PrimaryButton(
                     text = if (state.isHotWaterBusy) "开阀中…" else "开阀出水",
                     enabled = canOpen,
-                    onClick = onOpenClick,
+                    onClick = {
+                        dismissKeyboard()
+                        onOpenClick()
+                    },
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "输入设备上的 6 位终端码，或扫码开阀",
+                        "输入设备上的 6 位终端码，或扫码开阀；终端码会自动保存",
                         color = t.textTertiary, fontSize = 12.sp,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
                         "修改限额", color = t.primary, fontSize = 12.sp,
-                        modifier = Modifier.clickable { onShowLimitEditor(info) }.padding(4.dp),
+                        modifier = Modifier.clickable {
+                            dismissKeyboard()
+                            onShowLimitEditor(info)
+                        }.padding(4.dp),
                     )
                 }
             }
@@ -482,6 +519,81 @@ private fun IdleView(
                 modifier = Modifier.clickable { state.loadHotWater() }.padding(4.dp),
             )
         }
+    }
+}
+
+/**
+ * 6 位终端码格子输入：一格一个数字，当前位（聚焦时）主题色描边高亮。
+ * 隐藏的 BasicTextField 覆盖整行承接输入：普通键盘（不强制九宫格、可自由切换输入法）、
+ * 无键盘完成按钮、只留数字；点任意格子即聚焦重新输入，删除后重输；
+ * 输满 6 位自动清焦点并隐藏软键盘。
+ */
+@Composable
+private fun TermcodeBoxes(
+    code: String,
+    enabled: Boolean,
+    onCodeChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val t = LocalTokens.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var focused by remember { mutableStateOf(false) }
+    // 当前位：未满是下一位；已满停在最后一位，删掉即可改最后一位。
+    val activeIndex = code.length.coerceAtMost(5)
+    Box(modifier) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (i in 0 until 6) {
+                val isActive = focused && i == activeIndex
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(t.background)
+                        .border(
+                            if (isActive) 2.dp else 1.dp,
+                            if (isActive) t.primary else t.hairline,
+                            RoundedCornerShape(12.dp),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        code.getOrNull(i)?.toString() ?: "",
+                        color = t.textPrimary, fontSize = 22.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+        BasicTextField(
+            // 光标恒在末尾：逐位输入、退格删末位，行为与验证码格子一致。
+            value = TextFieldValue(text = code, selection = TextRange(code.length)),
+            onValueChange = { newValue ->
+                val digits = digitsOnly(newValue.text, 6)
+                if (digits != code) {
+                    onCodeChange(digits)
+                    if (digits.length == 6) {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                    }
+                }
+            },
+            modifier = Modifier
+                .matchParentSize()
+                .alpha(0f)
+                .onFocusChanged { focused = it.isFocused }
+                .semantics { contentDescription = "6 位终端码" },
+            enabled = enabled,
+            singleLine = true,
+            textStyle = TextStyle(color = Color.Transparent, fontSize = 22.sp),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Text,
+                autoCorrect = false,
+                imeAction = ImeAction.None,
+            ),
+            cursorBrush = SolidColor(Color.Transparent),
+        )
     }
 }
 

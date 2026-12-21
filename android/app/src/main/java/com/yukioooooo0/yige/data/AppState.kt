@@ -41,6 +41,17 @@ class AppState(private val appContext: Context) {
         private set
     var hotWaterError by mutableStateOf<String?>(null)
     var hotWaterNotice by mutableStateOf<String?>(null)
+
+    /**
+     * 热水 6 位终端码：首页折叠行与生活页共用同一份，持久化保存（设备码非凭据，
+     * 存普通 SharedPreferences），下次打开自动填好；退出登录不清除。
+     */
+    var hotWaterTermcode by mutableStateOf(
+        appContext.getSharedPreferences("yige-state", Context.MODE_PRIVATE)
+            .getString(HOT_WATER_TERMCODE_KEY, null)
+            .orEmpty().filter { it in '0'..'9' }.take(6)
+    )
+        private set
     private var waterContext: WanxiaoClient.WaterH5Context? = null
     private var hotWaterPollJob: Job? = null
 
@@ -85,6 +96,18 @@ class AppState(private val appContext: Context) {
     }
 
     // ---- 热水 ----
+
+    /** 更新终端码（只留数字、最多 6 位）并立即持久化；清空时删掉保存值。 */
+    fun updateHotWaterTermcode(code: String) {
+        val clean = code.filter { it in '0'..'9' }.take(6)
+        if (clean == hotWaterTermcode) return
+        hotWaterTermcode = clean
+        if (clean.isEmpty()) {
+            prefs.edit().remove(HOT_WATER_TERMCODE_KEY).apply()
+        } else {
+            prefs.edit().putString(HOT_WATER_TERMCODE_KEY, clean).apply()
+        }
+    }
 
     private suspend fun ensureWaterContext(force: Boolean = false): WanxiaoClient.WaterH5Context {
         if (!force) waterContext?.let { return it }
@@ -358,5 +381,6 @@ class AppState(private val appContext: Context) {
 
     companion object {
         private const val HOT_WATER_SESSION_KEY = "hot-water-session"
+        private const val HOT_WATER_TERMCODE_KEY = "hot-water-termcode"
     }
 }

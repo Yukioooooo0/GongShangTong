@@ -22,7 +22,6 @@ import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -33,7 +32,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yukioooooo0.yige.data.AppState
@@ -248,7 +246,7 @@ private fun MeterScale(fraction: Double, color: Color) {
     }
 }
 
-/** 饮用水卡：今日/本月升数、次数、消费 + 最近 5 条明细。 */
+/** 饮用水卡：只留汇总（今日/本月升数、本月次数与消费）+ 计时记录说明，不列消费明细。 */
 @Composable
 private fun DrinkingCard(water: DrinkingWater) {
     val t = LocalTokens.current
@@ -278,38 +276,6 @@ private fun DrinkingCard(water: DrinkingWater) {
                     color = t.textTertiary, fontSize = 12.sp,
                 )
             }
-            // 最近记录明细：今日升数由哪几次接水累加，一眼可核对。
-            val recent = water.records.sortedByDescending { it.time }.take(5)
-            if (recent.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                HorizontalDivider(color = t.hairline)
-                recent.forEach { record ->
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            record.time.drop(5).take(11),
-                            color = t.textSecondary, fontSize = 12.sp,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            record.place, color = t.textTertiary, fontSize = 12.sp,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            record.liters?.let { litersText(it) } ?: "计时",
-                            color = t.textPrimary, fontSize = 12.sp,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(formatMoney(record.fare), color = t.textSecondary, fontSize = 12.sp)
-                    }
-                }
-            }
         }
     }
 }
-
-/** 升数文案：不足 1 升显示毫升，避免 0.2 L 这种看不出量级的数。 */
-private fun litersText(liters: Double): String =
-    if (liters < 1) "%.0f mL".format(liters * 1000) else "%.2f L".format(liters)

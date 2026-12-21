@@ -19,13 +19,16 @@ struct TodayView: View {
                         LoginPromptCard(
                             message: "登录后这里会显示宿舍水电余额与热水状态。")
                     }
-                    leaveStrip
+                    if highlightedLeave != nil {
+                        leaveStrip
+                    }
                     timelinePlaceholder
                 }
                 .padding(16)
             }
             .background(Tokens.background)
             .navigationBarHidden(true)
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
                 await state.refresh()
                 await state.loadHotWater()
@@ -143,8 +146,9 @@ struct TodayView: View {
         HotWaterCard(collapsible: true)
     }
 
-    /// 请假小条：最近一条审批中的请假；没有审批中则显示最近一条记录状态。
-    /// 未添加请假账号时保持占位文案。
+    /// 请假通知条：只显示已通过（examination_state >= 3）、还没到期
+    /// （结束时间未过）且开始时间在 7 天内的一条；已撤销/审批中/被驳回/
+    /// 已过期不显示。没有符合的记录时整条不出现。请假页列表不受影响。
     private var leaveStrip: some View {
         HStack(spacing: 10) {
             Image(systemName: "doc.text")
@@ -168,18 +172,45 @@ struct TodayView: View {
         .yigeCard()
     }
 
+    /// 符合通知条条件的一条：已通过、结束时间未过、开始时间不晚于
+    /// 7 天后（请假区间与最近 7 天窗口相交）。多条符合取开始最早的一条。
+    /// 时间解析不出的记录无法确认条件，不显示。
     private var highlightedLeave: LeaveRecord? {
-        state.leaveRecords.first { $0.isPending } ?? state.leaveRecords.first
+        let now = Date()
+        let windowEnd = now.addingTimeInterval(7 * 24 * 60 * 60)
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var best: (record: LeaveRecord, begin: Date)?
+        for record in state.leaveRecords {
+            guard record.state >= 3,
+                  let begin = parser.date(from: record.beginTime),
+                  begin <= windowEnd,
+                  let end = parser.date(from: record.endTime),
+                  end > now
+            else { continue }
+            if best == nil || begin < best!.begin {
+                best = (record, begin)
+            }
+        }
+        return best?.record
     }
 
     private var leaveStripText: String {
-        guard state.hasLeaveCredential else {
-            return "添加请假账号后，这里显示请假状态"
-        }
-        guard let record = highlightedLeave else {
-            return state.isLoadingLeave ? "正在加载请假记录…" : "本学期暂无请假记录"
-        }
-        return "\(record.typeText) · \(record.beginTime) 开始"
+        guard let record = highlightedLeave else { return "" }
+        return "\(record.typeText) · \(shortBeginText(record.beginTime)) 开始"
+    }
+
+    /// 开始时间短文案：M月d日 HH:mm，解析不出时原样显示。
+    private func shortBeginText(_ text: String) -> String {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        guard let date = parser.date(from: text) else { return text }
+        let out = DateFormatter()
+        out.locale = Locale(identifier: "zh_CN")
+        out.dateFormat = "M月d日 HH:mm"
+        return out.string(from: date)
     }
 
     /// 日脊时间轴占位：课表接入后在此串起全天课程。
