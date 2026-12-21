@@ -60,18 +60,36 @@ enum UpdateService {
     /// 这里不要过滤已跳过的版本：账号页手动检查即使跳过过也要弹窗，
     /// 跳过过滤只做在启动静默检查里。
     static func fetchUpdate() async throws -> UpdateInfo? {
-        var lastError: Error = URLError(.badServerResponse)
-        for source in versionURLs {
-            do {
-                return try await fetchUpdate(from: source)
-            } catch {
-                lastError = error
+        // 多源并行拉取，取 build 最高的一份。不能「哪个先通就用哪个」：
+        // jsDelivr 等 CDN 可能缓存着旧版，先返回旧版会把更新吞掉。
+        let results = await withTaskGroup(
+            of: Result<UpdateInfo, Error>.self
+        ) { group in
+            for source in versionURLs {
+                group.addTask {
+                    do {
+                        return .success(try await fetchUpdate(from: source))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
             }
+            var collected: [Result<UpdateInfo, Error>] = []
+            for await result in group { collected.append(result) }
+            return collected
         }
-        throw lastError
+        let updates = results.compactMap { try? $0.get() }
+        guard let latest = updates.max(by: { $0.build < $1.build }) else {
+            // 全部源失败：抛第一个错误，调用方决定静默还是中文提示。
+            for result in results {
+                if case .failure(let error) = result { throw error }
+            }
+            throw URLError(.badServerResponse)
+        }
+        return latest.build > currentBuild ? latest : nil
     }
 
-    private static func fetchUpdate(from source: URL) async throws -> UpdateInfo? {
+    private static func fetchUpdate(from source: URL) async throws -> UpdateInfo {
         // 加时间戳绕过 CDN 缓存，避免刚发版查不到。
         var components = URLComponents(url: source, resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(
@@ -84,7 +102,6 @@ enum UpdateService {
             throw URLError(.badServerResponse)
         }
         let ios = try JSONDecoder().decode(Payload.self, from: data).ios
-        guard ios.build > currentBuild else { return nil }
         // 只打开 https 下载链接；优先 ipaUrls 数组，缺失时按 ipaUrl
         // 自动生成镜像变体（镜像在前、直连兜底），兼容旧格式。
         var rawURLs = (ios.ipaUrls ?? []).filter { $0.hasPrefix("https://") }

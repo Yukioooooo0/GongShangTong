@@ -11,6 +11,9 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -139,19 +142,26 @@ object UpdateChecker {
         }
     }
 
-    /** 逐个源拉 version.json，哪个通了用哪个；全失败抛错（UI 给中文提示）。 */
-    private suspend fun fetchLatest(): UpdateInfo = withContext(Dispatchers.IO) {
-        var lastError: Exception? = null
-        for (source in VERSION_URLS) {
-            try {
-                return@withContext fetchFrom(source)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
+    /**
+     * 多源并行拉 version.json，取 versionCode 最高的一份。
+     * 不能「哪个先通就用哪个」：jsDelivr 等 CDN 可能缓存着旧版，
+     * 先返回旧版会把新版更新吞掉。全失败抛错（UI 给中文提示）。
+     */
+    private suspend fun fetchLatest(): UpdateInfo = coroutineScope {
+        val results = VERSION_URLS.map { source ->
+            async(Dispatchers.IO) {
+                try {
+                    Result.success(fetchFrom(source))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
             }
-        }
-        throw lastError ?: IOException("all sources failed")
+        }.awaitAll()
+        results.mapNotNull { it.getOrNull() }.maxByOrNull { it.versionCode }
+            ?: throw (results.firstNotNullOfOrNull { it.exceptionOrNull() }
+                ?: IOException("all sources failed"))
     }
 
     private fun fetchFrom(source: String): UpdateInfo {
