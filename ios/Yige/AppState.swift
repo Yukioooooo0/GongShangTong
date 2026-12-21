@@ -438,10 +438,13 @@ final class AppState: ObservableObject {
 
     /// 只刷新校园卡余额（不刷水电/饮用水），成功返回最新余额。
     func refreshCardBalance() async -> CardBalance? {
-        guard let acc = account, isLoggedIn else { return nil }
-        let client = WanxiaoClient(session: acc.session, key: acc.key)
-        guard let (bal, outid) = try? await client
-            .queryBalance(account: acc) else { return nil }
+        guard isLoggedIn else { return nil }
+        // 会话失效时静默重登重试一次（与查渠道/下单一致），
+        // 否则充值前查不到余额会被误判为不能充值、到账也核对不了。
+        guard let (bal, outid) = try? await withRechargeRetry({ acc in
+            try await WanxiaoClient(session: acc.session, key: acc.key)
+                .queryBalance(account: acc)
+        }) else { return nil }
         balance = bal
         if !outid.isEmpty, var updated = account {
             updated.outid = outid

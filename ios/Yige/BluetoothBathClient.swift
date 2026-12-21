@@ -23,7 +23,8 @@ extension WanxiaoClient {
 
     /// 限额转 4 位 16 进制（GetOrderno 的 limitTime/limitMoney）。
     static func hex4(_ value: Int) -> String {
-        String(format: "%04x", max(0, value))
+        // 4 位 hex 上限 0xFFFF：超限钳制，绝不生成超长 limit 字段写给终端。
+        String(format: "%04x", min(max(0, value), 0xFFFF))
     }
 
     private static func retcode(_ res: [String: Any]) -> Int {
@@ -86,11 +87,17 @@ extension WanxiaoClient {
                 return ""
             }
             return BathDevice(
-                id: field(["ID", "id"]),
+                platformId: field(["ID", "id"]),
                 termName: field(["TERMNAME", "termname", "termName"]),
                 poscode: field(["POSCODE", "poscode"]),
                 memo: field(["MEMO", "memo"]))
         }.filter { !$0.termName.isEmpty }
+        // 平台偶发重复行会让列表身份冲突、删除删错行：按终端码去重留首行。
+        .reduce(into: [BathDevice]()) { result, device in
+            if !result.contains(where: { $0.termName == device.termName }) {
+                result.append(device)
+            }
+        }
     }
 
     /// 绑定/删除终端（optype 0 绑定 / 2 删除）。返回 retcode：
@@ -218,8 +225,8 @@ extension WanxiaoClient {
                 "Referer": "https://xqh5.17wanxiao.com/",
             ]) { _, new in new },
             body: formBody([("method", method), ("param", paramText)]))
-        guard let res = try Self.parseJSON(data) as? [String: Any] else {
-            throw WanxiaoError.malformed("blueInvokFront 响应")
+        guard let res = (try? Self.parseJSON(data)) as? [String: Any] else {
+            throw WanxiaoError.malformed("blueInvokFront \(method) 响应")
         }
         // 文档说响应直接是结果对象；防御式地再解一层 body（有 result/type 时不解）。
         if res["result"] == nil, res["type"] == nil,
@@ -259,6 +266,11 @@ extension WanxiaoClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let r1 = Self.asString(res["R1"])
         guard !frame.isEmpty, !r1.isEmpty else {
+            let retmsg = Self.serverMessage(res, fallback: "")
+            if !retmsg.isEmpty {
+                throw WanxiaoError.server(
+                    code: Self.asString(res["retcode"]), message: retmsg)
+            }
             throw WanxiaoError.malformed("GetKey 无 result/R1")
         }
         return (frame, r1)

@@ -11,10 +11,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,7 +79,6 @@ import kotlin.math.roundToInt
  * 已绑定设备点按连接，输 6 位终端码绑定新设备；开阀/结束/删除/余额
  * 不足都走居中确认弹窗；蓝牙权限与开关问题给中文引导。
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BleBathCard(state: AppState) {
     val t = LocalTokens.current
@@ -99,7 +96,6 @@ fun BleBathCard(state: AppState) {
     var renameTarget by remember { mutableStateOf<BleBathDevice?>(null) }
     var renameText by remember { mutableStateOf("") }
     var localAlert by remember { mutableStateOf<String?>(null) }
-    var showDiagnostics by remember { mutableStateOf(false) }
 
     // 蓝牙就绪检查：权限 → 蓝牙开关 →（旧版安卓）定位开关，过了才执行动作。
     var pendingBleAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -161,7 +157,8 @@ fun BleBathCard(state: AppState) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
-        if (result.values.all { it }) {
+        // 空结果（请求被系统取消）values.all 为真，不能当已授权放行。
+        if (result.isNotEmpty() && result.values.all { it }) {
             checkBluetoothThenRun()
         } else {
             showPermissionGuide = true
@@ -218,13 +215,7 @@ fun BleBathCard(state: AppState) {
 
     YigeCard {
         Column {
-            Row(
-                Modifier.combinedClickable(
-                    onClick = {},
-                    onLongClick = { showDiagnostics = true },
-                ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.Shower, contentDescription = null, tint = t.waterBlue)
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -342,27 +333,12 @@ fun BleBathCard(state: AppState) {
                     onAction = {},
                 )
             }
-
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "诊断日志（长按标题也可打开）",
-                color = t.textTertiary, fontSize = 12.sp,
-                modifier = Modifier
-                    .clickable { showDiagnostics = true }
-                    .padding(4.dp),
-            )
         }
     }
 
-    if (showDiagnostics) {
-        BleBathDiagnosticsDialog(
-            controller = controller,
-            onDismiss = { showDiagnostics = false },
-        )
-    }
-
     // ---- 居中确认弹窗 ----
-    if (pendingStart) {
+    // 连接已断开/阶段已变时确认弹窗自动收起，不对着已断开的设备确认。
+    if (pendingStart && controller.phase == BleBathController.Phase.Idle) {
         val limit = controller.effectiveLimit
         ConfirmAlert(
             title = "开始洗浴？",
@@ -376,7 +352,7 @@ fun BleBathCard(state: AppState) {
             onDismiss = { pendingStart = false },
         )
     }
-    if (pendingEnd) {
+    if (pendingEnd && controller.phase == BleBathController.Phase.Using) {
         ConfirmAlert(
             title = "结束用水？",
             message = "将关阀并上传本次消费记录，当前消费 " +
@@ -466,11 +442,16 @@ fun BleBathCard(state: AppState) {
             onConfirm = {
                 showPermissionGuide = false
                 pendingBleAction = null
-                val intent = Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", context.packageName, null),
-                )
-                context.startActivity(intent)
+                try {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        ),
+                    )
+                } catch (e: Exception) {
+                    localAlert = "无法打开系统设置，请手动到设置里允许蓝牙权限。"
+                }
             },
             onDismiss = {
                 showPermissionGuide = false
@@ -504,7 +485,13 @@ fun BleBathCard(state: AppState) {
             onConfirm = {
                 showLocationOffGuide = false
                 pendingBleAction = null
-                context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS),
+                    )
+                } catch (e: Exception) {
+                    localAlert = "无法打开定位设置，请手动打开定位后重试。"
+                }
             },
             onDismiss = {
                 showLocationOffGuide = false
@@ -998,7 +985,7 @@ private fun BathBusyView(
  * 洗浴诊断日志查看：最近一次会话（持久化，重启后仍在），可复制/清除。
  * 内容只有命令/帧长/type/resultcode/retcode/断开状态码，
  * 不含 R1/R2 与任何凭据，可放心发给开发者排查。
- * 洗浴卡长按标题、卡底入口、账号页入口共用。
+ * 只从账号页版本更新卡下方的小字「诊断日志」入口打开。
  */
 @Composable
 fun BleBathDiagnosticsDialog(

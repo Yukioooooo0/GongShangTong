@@ -55,6 +55,9 @@ struct RechargeView: View {
     /// 已唤起支付宝等外部 App：回到本 App 时自动核对一次到账。
     @State private var externalAppOpened = false
     @State private var isAutoChecking = false
+    /// 到账核对代次：手动关闭与回前台自动核对竞态时只有最新一次能弹窗，
+    /// 防「已到账/暂未到账」两个弹窗互相覆盖或被吞。
+    @State private var arrivalCheckGeneration = 0
 
     private enum ActiveAlert: Identifiable {
         case confirm
@@ -129,10 +132,15 @@ struct RechargeView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                         .foregroundStyle(Tokens.primary)
+                        // 下单/核对中不许关页：订单已创建却看不到收银台，
+                        // 会误以为没下单而重复充值。
+                        .disabled(isOrdering || isCheckingArrival)
                 }
             }
             .safeAreaInset(edge: .bottom) { submitBar }
         }
+        .interactiveDismissDisabled(
+            isOrdering || isCheckingArrival || payPresentation != nil)
         .task { await loadGateways() }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -163,13 +171,17 @@ struct RechargeView: View {
                   let presentation = payPresentation, !isAutoChecking
             else { return }
             isAutoChecking = true
+            // 一次性：未到账也不在每次回前台重复查余额，手动关收银台会再核对。
+            externalAppOpened = false
+            arrivalCheckGeneration += 1
+            let generation = arrivalCheckGeneration
             Task {
                 let result = await state.checkRechargeArrival(
                     balanceBefore: presentation.balanceBefore,
                     amount: presentation.amount)
                 isAutoChecking = false
+                guard generation == arrivalCheckGeneration else { return }
                 if result.arrived {
-                    externalAppOpened = false
                     payPresentation = nil
                     try? await Task.sleep(nanoseconds: 450_000_000)
                     activeAlert = .message(
@@ -504,12 +516,15 @@ struct RechargeView: View {
         externalAppOpened = false
         payPresentation = nil
         isCheckingArrival = true
+        arrivalCheckGeneration += 1
+        let generation = arrivalCheckGeneration
         Task {
             try? await Task.sleep(nanoseconds: 450_000_000)
             let result = await state.checkRechargeArrival(
                 balanceBefore: presentation.balanceBefore,
                 amount: presentation.amount)
             isCheckingArrival = false
+            guard generation == arrivalCheckGeneration else { return }
             if result.arrived {
                 activeAlert = .message(
                     title: "充值已到账",
@@ -596,7 +611,9 @@ private struct PayWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         switch target {
         case .url(let url):
-            if Self.isExternalScheme(url) {
+            if Self.isBlockedScheme(url) {
+                webView.loadHTMLString(Self.externalHintHTML, baseURL: nil)
+            } else if Self.isExternalScheme(url) {
                 // 下单直接返回支付宝 scheme：交系统打开，页内留提示。
                 context.coordinator.openExternal(url)
                 webView.loadHTMLString(Self.externalHintHTML, baseURL: nil)
@@ -618,6 +635,15 @@ private struct PayWebView: UIViewRepresentable {
         guard let scheme = url.scheme?.lowercased() else { return false }
         return !["http", "https", "about", "data", "blob",
                  "javascript"].contains(scheme)
+    }
+
+    /// 收银台页面不该唤起的系统 scheme（拨号/短信/设置等）：
+    /// 拦截不打开，付款类 scheme（支付宝等）照常交系统。
+    static func isBlockedScheme(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return ["tel", "telprompt", "sms", "mailto", "facetime",
+                "facetime-audio", "itms-apps", "app-settings",
+                "prefs"].contains(scheme)
     }
 
     /// 完美校园自有回跳 scheme：付款结束回跳，关收银台核对到账。
@@ -668,6 +694,10 @@ private struct PayWebView: UIViewRepresentable {
                 DispatchQueue.main.async { self.parent.onReturnJump() }
                 return
             }
+            if PayWebView.isBlockedScheme(url) {
+                decisionHandler(.cancel)
+                return
+            }
             if PayWebView.isExternalScheme(url) {
                 // alipays://、alipay:// 等：交系统打开，不在页内加载。
                 decisionHandler(.cancel)
@@ -685,6 +715,8 @@ private struct PayWebView: UIViewRepresentable {
             if let url = navigationAction.request.url {
                 if PayWebView.isReturnScheme(url) {
                     DispatchQueue.main.async { self.parent.onReturnJump() }
+                } else if PayWebView.isBlockedScheme(url) {
+                    // 拨号/设置类 scheme 不打开。
                 } else if PayWebView.isExternalScheme(url) {
                     openExternal(url)
                 } else {
@@ -748,6 +780,37 @@ private struct PayWebView: UIViewRepresentable {
                                      ("确定", .default)]) { index in
                 completionHandler(index == 1)
             }
+        }
+
+        func webView(_ webView: WKWebView,
+                     runJavaScriptTextInputPanelWithPrompt prompt: String,
+                     defaultText: String?,
+                     initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping (String?) -> Void) {
+            let alert = UIAlertController(
+                title: nil, message: prompt, preferredStyle: .alert)
+            alert.addTextField { $0.text = defaultText }
+            alert.addAction(UIAlertAction(
+                title: "取消", style: .cancel) { _ in
+                completionHandler(nil)
+            })
+            alert.addAction(UIAlertAction(
+                title: "确定", style: .default) { _ in
+                completionHandler(alert.textFields?.first?.text)
+            })
+            guard let presenter = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap(\.windows)
+                .first(where: \.isKeyWindow)?
+                .rootViewController else {
+                completionHandler(nil)
+                return
+            }
+            var top = presenter
+            while let presented = top.presentedViewController {
+                top = presented
+            }
+            top.present(alert, animated: true)
         }
 
         private func presentJSAlert(

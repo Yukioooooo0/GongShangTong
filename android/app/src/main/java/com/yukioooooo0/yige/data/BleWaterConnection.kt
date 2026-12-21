@@ -66,6 +66,8 @@ class BleWaterConnection(context: Context) {
     @Volatile var onEvent: ((String) -> Unit)? = null
 
     @Volatile private var closed = false
+    /** 终端/系统已断开（非本 App 主动 close）：之后写帧直接报断开。 */
+    @Volatile private var disconnected = false
     @Volatile private var gatt: BluetoothGatt? = null
     @Volatile private var writeCharacteristic: BluetoothGattCharacteristic? = null
 
@@ -82,7 +84,7 @@ class BleWaterConnection(context: Context) {
     @Volatile private var descriptorDeferred: CompletableDeferred<Unit>? = null
     @Volatile private var writeDeferred: CompletableDeferred<Unit>? = null
 
-    val isClosed: Boolean get() = closed
+    val isClosed: Boolean get() = closed || disconnected
 
     private fun event(message: String) {
         try {
@@ -354,7 +356,7 @@ class BleWaterConnection(context: Context) {
      * [label] 是命令名，只进诊断日志与超时文案。
      */
     suspend fun writeFrame(hexFrame: String, label: String = "") {
-        if (closed) throw AppException("与洗浴设备的连接已断开，请重新连接")
+        if (isClosed) throw AppException("与洗浴设备的连接已断开，请重新连接")
         val chunks = chunkFrame(hexFrame)
         val frameBytes = hexFrame.trim().length / 2
         if (chunks.size > 1) {
@@ -541,6 +543,7 @@ class BleWaterConnection(context: Context) {
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     if (closed) return
+                    disconnected = true
                     event("BLE 断开 GATT status=$status")
                     failPending(
                         AppException("与洗浴设备的连接已断开，请重新连接")

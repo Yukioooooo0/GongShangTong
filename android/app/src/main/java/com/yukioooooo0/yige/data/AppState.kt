@@ -132,6 +132,9 @@ class AppState(private val appContext: Context) {
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
         bleBath.reset()
+        // 主动退出登录连带清掉洗浴诊断日志（含终端码/余额）；
+        // 登录失效不走这里，日志保留供排查后复制。
+        bleBath.clearDiagnosticLog()
         prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
     }
 
@@ -414,6 +417,8 @@ class AppState(private val appContext: Context) {
 
     private suspend fun queryAndStoreBalance(acc: Account): CardBalance {
         val (bal, outid) = WanxiaoClient(acc.session, acc.key).queryBalance(acc)
+        // 查询期间退出/换账号：旧账号余额与 outid 不落到新状态上。
+        if (account?.mobile != acc.mobile) return bal
         balance = bal
         if (outid.isNotEmpty() && account != null) {
             val updated = account!!.copy(outid = outid)

@@ -81,7 +81,7 @@ class BleBathController(
         private set
 
     /**
-     * 洗浴诊断日志（最近一次会话，持久化）：洗浴卡长按/账号页查看复制。
+     * 洗浴诊断日志（最近一次会话，持久化）：账号页「诊断日志」小字入口查看复制。
      * 只含命令/帧长/type/resultcode/retcode/断开状态码，无 R1/R2/凭据。
      */
     private val diagnostics = BleBathDiagnostics(appContext)
@@ -134,6 +134,11 @@ class BleBathController(
     /** 开始使用所处阶段（下单/等确认/开阀），断开时据此区分提示与日志。 */
     private var startStage: String = ""
 
+    // 看门狗与状态轮询的配合：HTTP 取帧在途时不算终端无应答（封顶
+    // 10 秒，网络真死仍会断开）；取帧完成后给一轮应答宽限期。
+    private var pollFetchStartedAtMillis: Long = 0L
+    private var pollGraceUntilMillis: Long = 0L
+
     // ---- 加载：平台默认限额 + 已绑定终端 + 本地限额 ----
 
     fun load(force: Boolean = false) {
@@ -141,8 +146,9 @@ class BleBathController(
         if (account.session.isEmpty()) return
         if (isLoading || phase != Phase.List) return
         if (!force && loadedFor == account.mobile + "|" + account.customerid) return
+        // 同步置忙防连点/下拉刷新与 LaunchedEffect 同帧双跑两份加载。
+        isLoading = true
         loadJob = scope.launch {
-            isLoading = true
             try {
                 try {
                     fetchList(forceContext = false)
@@ -332,16 +338,20 @@ class BleBathController(
                     " random长度=${jsonString(auth.opt("authenticationRandom")).length}"
             )
             if (jsonInt(auth.opt("resultcode")) != 0) {
-                throw AppException(
-                    "权限认证未通过（resultcode=${jsonInt(auth.opt("resultcode"))}），请稍后重试"
-                )
+                // resultcode 已进诊断日志，上屏只给中文结论。
+                throw AppException("权限认证未通过，请稍后重试")
             }
             r2 = auth.opt("R2")
             poscodeRaw = jsonString(auth.opt("poscode"))
             authenticationRandom = jsonString(auth.opt("authenticationRandom"))
             val terminalStatus = jsonInt(auth.opt("status"))
             val terminalCustomer = jsonString(auth.opt("customerid"))
-            if (poscodeRaw.isEmpty()) {
+            // R2/random 缺失时后续帧/下单必失败，认证阶段就明确报错，
+            // 不要带着空密钥进空闲、等开阀才笼统失败。
+            if (poscodeRaw.isEmpty() || authenticationRandom.isEmpty() ||
+                r2 == null || r2 == JSONObject.NULL ||
+                jsonString(r2).isEmpty()
+            ) {
                 throw AppException("设备返回异常，请稍后重试")
             }
 
@@ -370,6 +380,9 @@ class BleBathController(
                 refreshDevicesBestEffort(client, context)
             }
 
+            if (conn.isClosed) {
+                throw AppException("与洗浴设备的连接已断开，请重新连接")
+            }
             connectedTermCode = termCode
             connectedDeviceName = devices.firstOrNull { it.termName == termCode }
                 ?.displayName ?: device?.displayName ?: "洗浴设备 $termCode"
@@ -436,11 +449,19 @@ class BleBathController(
         if (record.isEmpty()) throw AppException("服务器出现错误，请稍后重试")
         val committed = client.bathPayCommit(context, record)
         if (!committed) throw AppException("服务器出现错误，请稍后重试")
-        val ackFrame = client.blueFrame(
-            "recordUploadResult",
-            blueParams().put("uploadResult", 0),
-        )
-        exchange(conn, TYPE_RECORD_ACK, ackFrame, EXCHANGE_TIMEOUT_MS)
+        // 记录已上传成功，回执超时不阻断连接（同结束流程）：
+        // 终端没收到回执会在下次连接再报记录，平台回 300 去重。
+        try {
+            val ackFrame = client.blueFrame(
+                "recordUploadResult",
+                blueParams().put("uploadResult", 0),
+            )
+            exchange(conn, TYPE_RECORD_ACK, ackFrame, EXCHANGE_TIMEOUT_MS)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("离线记录回执未确认（不阻断连接）：${describeError(e)}")
+        }
     }
 
     private suspend fun refreshDevicesBestEffort(
@@ -472,8 +493,16 @@ class BleBathController(
 
     private suspend fun startUseInternal() {
         val gen = generation
-        val conn = connection ?: return
-        val account = accountProvider() ?: return
+        val conn = connection
+        val account = accountProvider()
+        if (conn == null || account == null) {
+            // 不能把 phase 留在 Starting 无人收尾（界面会一直转圈）。
+            cleanupConnection()
+            phase = Phase.List
+            statusText = ""
+            alert = "与洗浴设备的连接已断开，请重新连接"
+            return
+        }
         phase = Phase.Starting
         statusText = "正在下单…"
         notice = null
@@ -486,6 +515,9 @@ class BleBathController(
         log("开始使用：HTTP 下单 WaterPayRequest（保活继续）")
         try {
             val context = contextProvider(false)
+            // 下单 HTTP 期间终端断开/退出登录会 cleanup 并递增代次：
+            // 过期流程立即停，不要再弹余额确认或写开阀帧。
+            if (gen != generation) return
             ctx = context
             resolveIds(context, account)
             val client = clientProvider()
@@ -503,6 +535,7 @@ class BleBathController(
                 poscodeRaw = poscodeRaw,
                 randomnumDecimal = parseHexLong(authenticationRandom),
             )
+            if (gen != generation) return
             cardBalanceFen = order.oddfareFen
             log(
                 "下单成功 retcode=${order.retcode}" +
@@ -528,8 +561,12 @@ class BleBathController(
                 val deferred = CompletableDeferred<Boolean>()
                 lowBalanceDeferred = deferred
                 pendingLowBalance = order.oddfareFen to limit
+                // 等确认封顶 2 分钟：用户切走页面/弹窗被收起时不能
+                // 让保活与 Starting 状态无限挂着，超时按取消回空闲。
                 val confirmed = try {
-                    deferred.await()
+                    kotlinx.coroutines.withTimeoutOrNull(
+                        LOW_BALANCE_CONFIRM_TIMEOUT_MS,
+                    ) { deferred.await() } ?: false
                 } finally {
                     pendingLowBalance = null
                     if (lowBalanceDeferred === deferred) lowBalanceDeferred = null
@@ -568,7 +605,7 @@ class BleBathController(
             log("开阀应答 type=3 resultcode=$resultcode")
             if (resultcode != 0) {
                 backToIdle()
-                alert = "开阀失败（终端返回 resultcode=$resultcode），请稍后重试"
+                alert = "开阀失败，请稍后重试"
                 return
             }
             isContinue = false
@@ -697,11 +734,21 @@ class BleBathController(
                 var succeeded = false
                 try {
                     val conn = connection ?: break
-                    // HTTP 取帧耗时不算终端无应答：每轮先刷新看门狗基线，
-                    // 否则取帧慢于 5 秒会误触发无通知超时断开。
-                    conn.touchNotificationBaseline()
-                    val frame = clientProvider()
-                        .blueFrame("GetControlStatus", blueParams())
+                    // 不再每轮刷新通知基线：终端真无应答时那样会让
+                    // 5 秒看门狗永远不触发。取帧在途/应答宽限由
+                    // pollFetchStartedAtMillis/pollGraceUntilMillis 表达。
+                    pollFetchStartedAtMillis = System.currentTimeMillis()
+                    val frame = try {
+                        val fetched = clientProvider()
+                            .blueFrame("GetControlStatus", blueParams())
+                        // 宽限只给成功取帧后等应答的这一轮；取帧
+                        // 连续失败时不续宽限，看门狗照常断开。
+                        pollGraceUntilMillis =
+                            System.currentTimeMillis() + POLL_TIMEOUT_MS
+                        fetched
+                    } finally {
+                        pollFetchStartedAtMillis = 0L
+                    }
                     val noti = exchange(conn, TYPE_CONTROL_STATUS, frame, POLL_TIMEOUT_MS)
                     if (gen != generation || phase != Phase.Using) break
                     succeeded = true
@@ -798,8 +845,12 @@ class BleBathController(
                 if (gen != generation || phase != Phase.Using) break
                 val conn = connection ?: break
                 val last = conn.lastNotificationAtMillis
+                val now = System.currentTimeMillis()
+                val fetchInFlight = pollFetchStartedAtMillis > 0 &&
+                    now - pollFetchStartedAtMillis < POLL_FETCH_WATCHDOG_CAP_MS
                 if (last > 0 &&
-                    System.currentTimeMillis() - last > NOTIFICATION_TIMEOUT_MS
+                    now - last > NOTIFICATION_TIMEOUT_MS &&
+                    now > pollGraceUntilMillis && !fetchInFlight
                 ) {
                     log("5 秒无通知超时（看门狗），主动断开")
                     cleanupConnection()
@@ -830,7 +881,15 @@ class BleBathController(
 
     private suspend fun endUseInternal() {
         val gen = generation
-        val conn = connection ?: return
+        val conn = connection
+        if (conn == null) {
+            cleanupConnection()
+            phase = Phase.List
+            statusText = ""
+            alert = "与洗浴设备的连接已断开。用水可能仍在继续，" +
+                "请靠近设备重新连接查看。"
+            return
+        }
         phase = Phase.Ending
         statusText = "正在关阀，请稍后…"
         notice = null
@@ -888,6 +947,9 @@ class BleBathController(
                     // 忽略：下次连接 GetLog 会再同步，平台对重复记录回 300。
                 }
             }
+            // 上传期间已断开/退出：断开提示已由断开处理给出，
+            // 不要再叠一条「已结束」通知与之矛盾。
+            if (gen != generation) return
             log("用水结束流程完成，断开")
             cleanupConnection()
             phase = Phase.List
@@ -936,8 +998,8 @@ class BleBathController(
     ) {
         if (phase != Phase.List || isEditingDevice) return
         val account = accountProvider() ?: return
+        isEditingDevice = true
         editJob = scope.launch {
-            isEditingDevice = true
             try {
                 val context = contextProvider(false)
                 ctx = context
@@ -995,6 +1057,9 @@ class BleBathController(
                 )
                 continue
             }
+            // 解帧 HTTP 期间会话已清理/换了新会话：旧帧绝不能分发给
+            // 新会话的等待者（waiters 是跨会话共用的一张表）。
+            if (gen != generation) break
             val type = jsonInt(noti.opt("type"))
             val waiter = waiters.remove(type)
             log(
@@ -1101,7 +1166,8 @@ class BleBathController(
         62, 61, 60 -> "连接失败"
         133 -> "蓝牙连接错误"
         0 -> "正常断开"
-        else -> "状态码 $status"
+        // 具体 status 只进诊断日志，上屏不带内部状态码。
+        else -> "连接中断"
     }
 
     /**
@@ -1130,6 +1196,8 @@ class BleBathController(
         connectedDeviceName = ""
         connectedTermCode = ""
         startStage = ""
+        pollFetchStartedAtMillis = 0L
+        pollGraceUntilMillis = 0L
         isContinue = false
         amountFen = 0
         usageStartedAtMillis = 0L
@@ -1148,6 +1216,8 @@ class BleBathController(
         cleanupConnection()
         phase = Phase.List
         statusText = ""
+        isLoading = false
+        isEditingDevice = false
         devices = emptyList()
         platformLimit = null
         localLimit = null
@@ -1167,8 +1237,8 @@ class BleBathController(
 
     private fun blueParams(): JSONObject {
         val params = JSONObject().put("poscode", poscodeRaw)
-        if (r1 != null) params.put("R1", r1)
-        if (r2 != null) params.put("R2", r2)
+        if (r1 != null && r1 != JSONObject.NULL) params.put("R1", r1)
+        if (r2 != null && r2 != JSONObject.NULL) params.put("R2", r2)
         return params
     }
 
@@ -1247,6 +1317,8 @@ class BleBathController(
         private const val POLL_INTERVAL_MS = 717L
         private const val KEEP_ALIVE_INTERVAL_MS = 4_000L
         private const val NOTIFICATION_TIMEOUT_MS = 5_000L
+        private const val POLL_FETCH_WATCHDOG_CAP_MS = 10_000L
+        private const val LOW_BALANCE_CONFIRM_TIMEOUT_MS = 120_000L
 
         // getWaterParam 实测默认：1000 分 / 60 分钟（文档 5.0）。
         private const val DEFAULT_MAX_FARE_FEN = 1000

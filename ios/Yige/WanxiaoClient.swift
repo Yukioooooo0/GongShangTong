@@ -373,7 +373,14 @@ final class WanxiaoClient {
                 payType: Self.asString(item["payType"]),
                 isPrepay: Self.asBool(item["isPrepay"]) ?? false,
                 popupFlag: Self.asBool(item["popupflag"]) ?? false,
-                iconURL: icon.hasPrefix("http") ? URL(string: icon) : nil)
+                // 图标只认 https，http 会被 ATS 拦成空白占位。
+                iconURL: icon.hasPrefix("https://") ? URL(string: icon) : nil)
+        }
+        // 渠道 id 重复会让列表身份冲突、选中态串行：按 id 去重留首行。
+        .reduce(into: [RechargeGateway]()) { result, gateway in
+            if !result.contains(where: { $0.id == gateway.id }) {
+                result.append(gateway)
+            }
         }
     }
 

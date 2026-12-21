@@ -62,6 +62,9 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     @Published private(set) var consumptionStart: Date?
     @Published private(set) var sessionStartedAt: Date?
     @Published private(set) var isContinue = false
+    /// 开阀帧已（将）写入终端：此后不许「取消并断开」，
+    /// 否则终端可能已出水而 App 断开无人轮询/结束。
+    @Published private(set) var isOpeningValve = false
     @Published private(set) var finishedAmountFen = 0
     @Published private(set) var finishedDurationSeconds = 0
     /// 最近一次洗浴会话的诊断日志（持久化，App 重启后仍可查看/复制）。
@@ -159,7 +162,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             } catch let retryError where retryError.isCancellationSignal {
                 return
             } catch {
-                loadError = error.userFacingMessage
+                loadError = retryError.userFacingMessage
             }
         }
     }
@@ -173,6 +176,9 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             platformLimit = result.limit
             withhold = result.withhold
         } else if platformLimit == nil {
+            // 限额取不到时不沿用旧会话的代扣标记（可能已换账号），
+            // 宁可多走一次余额校验，也不跳过校验直接开阀。
+            withhold = false
             platformLimit = BathLimit(maxFareFen: 1000, maxTimeMinutes: 60)
         }
         applyEffectiveLimit()
@@ -212,7 +218,9 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             let local = BathLimit(
                 maxFareFen: Int(WanxiaoClient.asDouble(obj["max_fare_limit"])),
                 maxTimeMinutes: Int(WanxiaoClient.asDouble(obj["max_time_limit"])))
-            if local.isSet {
+            // 超出 4 位 hex 协议上限的旧本地限额视为脏数据，回落平台默认。
+            if local.isSet, local.maxFareFen <= 0xFFFF,
+               local.maxTimeMinutes <= 1440 {
                 limit = local
                 isLocalLimit = true
                 return
@@ -223,7 +231,9 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     }
 
     func saveLimit(_ newLimit: BathLimit) {
-        guard newLimit.isSet, !customerCode.isEmpty else { return }
+        guard newLimit.isSet, !customerCode.isEmpty,
+              newLimit.maxFareFen <= 0xFFFF,
+              newLimit.maxTimeMinutes <= 1440 else { return }
         let obj: [String: Any] = [
             "max_fare_limit": newLimit.maxFareFen,
             "max_time_limit": newLimit.maxTimeMinutes,
@@ -274,6 +284,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                     platformLimit = result.limit
                     withhold = result.withhold
                 } else if platformLimit == nil {
+                    withhold = false
                     platformLimit = BathLimit(maxFareFen: 1000, maxTimeMinutes: 60)
                 }
                 applyEffectiveLimit()
@@ -356,14 +367,17 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         let res = try await exchange(
             label: "GetKey", frameHex: key.frame, expectedType: 1,
             gen: gen, timeout: 10)
-        guard Self.intField(res, "resultcode") == 0 else {
+        // resultcode 缺失时 intField 默认 0 会误判认证成功，必须先验存在。
+        guard res["resultcode"] != nil,
+              Self.intField(res, "resultcode") == 0 else {
             throw BathError.message(
                 "权限认证未通过（终端返回码 \(Self.intField(res, "resultcode"))），请稍后重试")
         }
         r2 = WanxiaoClient.asString(res["R2"])
         authenticationRandom = WanxiaoClient.asString(res["authenticationRandom"])
         poscode = WanxiaoClient.asString(res["poscode"])
-        guard !r2.isEmpty, !poscode.isEmpty else {
+        guard !r2.isEmpty, !poscode.isEmpty,
+              !authenticationRandom.isEmpty else {
             throw BathError.message("设备认证失败，请靠近设备后重试")
         }
         return (Self.intField(res, "status"),
@@ -539,6 +553,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             ])
         try check(gen)
         stopKeepAlive()
+        isOpeningValve = true
+        defer { isOpeningValve = false }
         let res: [String: Any]
         do {
             res = try await exchange(
@@ -550,7 +566,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 "开阀应答超时：若已出水请断开重连查看使用状态，否则请重试")
         }
         let resultCode = Self.intField(res, "resultcode")
-        guard resultCode == 0 else {
+        // resultcode 缺失默认 0 会误报开阀成功进轮询，必须先验存在。
+        guard res["resultcode"] != nil, resultCode == 0 else {
             throw BathError.message(
                 "开阀失败（终端返回码 \(resultCode)），请稍后重试")
         }
@@ -852,6 +869,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     func disconnect() {
         guard phase == .connectedIdle || phase == .connecting
                 || phase == .starting else { return }
+        // 开阀帧已写入：断开会让已出水的终端无人管理，等应答/轮询收尾。
+        guard !isOpeningValve else { return }
         log("用户主动断开 phase=\(phase)")
         cleanup()
         phase = .idle
@@ -870,8 +889,9 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 ?? WanxiaoClient.intFromHex(device.poscode)
             try await deps.client.bathEditDevice(
                 deps.ctx, optype: 2, poscode: poscodeValue,
-                customerid: customerid, memo: device.memo, id: device.id)
-            devices.removeAll { $0.id == device.id && !$0.id.isEmpty }
+                customerid: customerid, memo: device.memo,
+                id: device.platformId)
+            devices.removeAll { $0.id == device.id }
             notice = "已删除设备"
             await load()
         } catch let error where error.isCancellationSignal {
@@ -897,6 +917,12 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         deps = nil
         customerCode = ""
         customerid = ""
+        withhold = false
+        isOpeningValve = false
+        // 诊断日志含终端码/余额：退出或登录失效即清，不留给下个账号看。
+        diagnosticLines = []
+        diagnosticLogText = ""
+        UserDefaults.standard.removeObject(forKey: "bath-diagnostic-log")
     }
 
     /// 统一清理：停循环、唤醒等待器（取消信号）、断开外设、清会话密钥。
@@ -951,6 +977,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         authenticationRandom = ""
         pendingOrderData = nil
         isContinue = false
+        isOpeningValve = false
     }
 
     private func check(_ gen: Int) throws {
@@ -1486,6 +1513,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             " 系统错误=\(($0 as NSError).domain)/\(($0 as NSError).code)"
         } ?? ""
         log("终端主动断开 phase=\(stage)\(codeText)")
+        let openingValve = isOpeningValve
         cleanup()
         phase = .idle
         statusText = ""
@@ -1493,7 +1521,10 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         case .using, .ending:
             errorMessage = "终端断开了蓝牙连接，用水记录会在下次连接时自动上传"
         case .starting:
-            errorMessage = "开阀前终端断开了蓝牙连接，未出水，请重新连接后重试"
+            // 开阀帧已写入时不能断言未出水：终端可能已开阀。
+            errorMessage = openingValve
+                ? "开阀过程中终端断开了蓝牙连接：若已出水请重新连接查看使用状态"
+                : "开阀前终端断开了蓝牙连接，未出水，请重新连接后重试"
         case .connecting:
             errorMessage = "连接过程中终端断开了蓝牙连接，请靠近设备后重试"
         default:
@@ -1539,7 +1570,11 @@ extension BluetoothBathManager: CBCentralManagerDelegate {
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         MainActor.assumeIsolated {
             bluetoothState = central.state
-            if central.state != .poweredOn, phase != .idle, phase != .finished {
+            // unknown/resetting 是系统瞬态，不据此拆掉进行中的会话。
+            if central.state == .poweredOff
+                || central.state == .unauthorized
+                || central.state == .unsupported,
+               phase != .idle, phase != .finished {
                 // 蓝牙被关/权限被收回：按断开处理并给中文引导。
                 let message: String
                 switch central.state {

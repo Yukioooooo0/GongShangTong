@@ -11,8 +11,6 @@ struct BluetoothBathCard: View {
     @State private var bindCode = ""
     @FocusState private var bindCodeFocused: Bool
     @State private var showLimitEditor = false
-    @State private var showDiagnosticLog = false
-    @State private var logCopied = false
     /// 全卡只挂一个 alert：旧版三个 .alert 叠在同一视图上，
     /// 「开始洗浴？」确认后紧接着的余额确认弹窗会被 SwiftUI 吞掉，
     /// 状态机卡在等待确认、保活停掉，终端超时断开。
@@ -42,11 +40,6 @@ struct BluetoothBathCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-                .contentShape(Rectangle())
-                .onLongPressGesture {
-                    logCopied = false
-                    showDiagnosticLog = true
-                }
             if let notice = bath.notice {
                 noticeRow(notice)
             }
@@ -59,7 +52,6 @@ struct BluetoothBathCard: View {
                     .font(.footnote)
                     .foregroundStyle(Tokens.brickRed)
             }
-            diagnosticLogRow
         }
         .padding(16)
         .yigeCard()
@@ -100,6 +92,10 @@ struct BluetoothBathCard: View {
     }
 
     private func enqueue(_ cardAlert: CardAlert) {
+        // 弹窗延迟呈现期间连点会重复排队（如开始确认弹两次）：同 id 只留一份。
+        guard activeAlert?.id != cardAlert.id,
+              !queuedAlerts.contains(where: { $0.id == cardAlert.id })
+        else { return }
         queuedAlerts.append(cardAlert)
         schedulePresentAlert()
     }
@@ -166,52 +162,6 @@ struct BluetoothBathCard: View {
                     Task { await bath.deleteDevice(device) }
                 },
                 secondaryButton: .cancel(Text("取消")))
-        }
-    }
-
-    private var diagnosticLogRow: some View {
-        HStack {
-            Spacer()
-            Button {
-                logCopied = false
-                showDiagnosticLog = true
-            } label: {
-                Label("诊断日志", systemImage: "doc.text.magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(Tokens.textTertiary)
-            }
-            .buttonStyle(.plain)
-        }
-        .sheet(isPresented: $showDiagnosticLog) {
-            diagnosticLogSheet
-        }
-    }
-
-    private var diagnosticLogSheet: some View {
-        NavigationStack {
-            ScrollView {
-                Text(bath.diagnosticLogText.isEmpty
-                     ? "暂无诊断日志。连接一次洗浴设备后，这里会记录最近一次会话的每一步，可复制发给开发者排查。"
-                     : bath.diagnosticLogText)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
-            }
-            .navigationTitle("洗浴诊断日志")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") { showDiagnosticLog = false }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(logCopied ? "已复制" : "复制") {
-                        UIPasteboard.general.string = bath.diagnosticLogText
-                        logCopied = true
-                    }
-                    .disabled(bath.diagnosticLogText.isEmpty)
-                }
-            }
         }
     }
 
@@ -408,11 +358,21 @@ struct BluetoothBathCard: View {
                 .buttonStyle(.plain)
                 .disabled(!limitInputValid)
             }
+            if (!limitFareText.isEmpty || !limitMinutesText.isEmpty),
+               !limitInputValid {
+                Text("金额需在 ¥0.01–¥655.35 之间，时长需在 1–1440 分钟之间")
+                    .font(.caption)
+                    .foregroundStyle(Tokens.brickRed)
+            }
         }
     }
 
     private var limitInputValid: Bool {
-        (Double(limitFareText) ?? 0) > 0 && (Int(limitMinutesText) ?? 0) > 0
+        let fareFen = Int(((Double(limitFareText) ?? 0) * 100).rounded())
+        let minutes = Int(limitMinutesText) ?? 0
+        // 上限：金额受 GetOrderno 4 位 hex 协议限制（¥655.35），时长一天封顶。
+        return fareFen > 0 && fareFen <= 0xFFFF
+            && minutes > 0 && minutes <= 1440
     }
 
     private func limitField(title: String, text: Binding<String>,
@@ -422,6 +382,10 @@ struct BluetoothBathCard: View {
                 .font(.caption)
                 .foregroundStyle(Tokens.textTertiary)
             TextField(title, text: text)
+                // 普通键盘（可自由切换输入法），不强制九宫格、无完成按钮。
+                .keyboardType(.default)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
                 .font(.headline)
                 .monospacedDigit()
                 .multilineTextAlignment(.center)
@@ -442,6 +406,14 @@ struct BluetoothBathCard: View {
                         if parts.count > 2 {
                             filtered = parts[0] + "."
                                 + parts.dropFirst().joined()
+                        }
+                        // 金额小数最多两位，防保存时四舍五入悄悄改限额。
+                        if let dot = filtered.firstIndex(of: ".") {
+                            let fraction = filtered[filtered.index(after: dot)...]
+                            if fraction.count > 2 {
+                                filtered = String(filtered[...dot])
+                                    + String(fraction.prefix(2))
+                            }
                         }
                     }
                     text.wrappedValue = String(filtered.prefix(8))
@@ -518,8 +490,9 @@ struct BluetoothBathCard: View {
                 .font(.subheadline)
                 .foregroundStyle(Tokens.textSecondary)
             }
-            if bath.phase == .starting {
-                // 等待确认/下单卡住时的逃生口，不必等终端超时断开。
+            if bath.phase == .starting, !bath.isOpeningValve {
+                // 等待确认/下单卡住时的逃生口，不必等终端超时断开；
+                // 开阀帧已写入后隐藏，防已出水却断开无人管理。
                 Button("取消并断开") {
                     bath.disconnect()
                 }

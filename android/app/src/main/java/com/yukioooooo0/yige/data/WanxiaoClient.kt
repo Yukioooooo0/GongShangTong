@@ -487,8 +487,8 @@ class WanxiaoClient(
      * 创建充值订单（真实生成待支付订单，勿在测试中调用）。
      * [amountText] 是元的字符串（如 "10"、"50.5"）；渠道字段原样回传，
      * caskDesk 时带 type:"4"，idType 用登录返回的 type。
-     * 返回解析出的收银台入口；解析不到时抛带诊断字段清单的中文错误
-     * （只列字段名，不含签名/凭据的值，签名类字段名也不列）。
+     * 返回解析出的收银台入口；解析不到时抛中文错误（内部字段名
+     * 不上屏，符合全 App 内部标记不上 UI 的规则）。
      */
     suspend fun createRechargeOrder(
         account: Account,
@@ -513,8 +513,7 @@ class WanxiaoClient(
         return parseRechargeCheckout(res)
             ?: throw AppException(
                 "订单已创建，但没能打开付款页面，请稍后重试；" +
-                    "如已扣款请勿重复充值，先下拉刷新核对余额。\n" +
-                    "诊断字段：" + rechargeDiagnosticFields(res)
+                    "如已扣款请勿重复充值，先下拉刷新核对余额。"
             )
     }
 
@@ -751,31 +750,6 @@ class WanxiaoClient(
             .toList()
         if (fields.isEmpty()) return null
         return RechargeCheckout.Form(action, method, fields)
-    }
-
-    /**
-     * 诊断字段清单：只列字段路径名，签名/凭据类字段连名字都不列，
-     * 值一律不带（防把 sign/token 等带到界面上）。
-     */
-    private fun rechargeDiagnosticFields(res: JSONObject): String {
-        val sensitive = listOf(
-            "sign", "token", "session", "key", "secret", "password",
-            "credential", "auth", "cookie",
-        )
-        val fields = mutableListOf<String>()
-        fun walk(obj: JSONObject, prefix: String, depth: Int) {
-            if (depth > 3 || fields.size >= 60) return
-            for (key in obj.keys()) {
-                if (fields.size >= 60) return
-                val lower = key.lowercase()
-                if (sensitive.any { lower.contains(it) }) continue
-                val path = if (prefix.isEmpty()) key else "$prefix.$key"
-                fields.add(path)
-                asDict(obj.opt(key))?.let { walk(it, path, depth + 1) }
-            }
-        }
-        walk(res, "", 0)
-        return if (fields.isEmpty()) "无" else fields.joinToString("、")
     }
 
     // ---- 智慧水电 H5 ----
@@ -1375,7 +1349,8 @@ class WanxiaoClient(
         val isHexFrame = frame.length >= 8 && frame.length % 2 == 0 &&
             frame.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         if (!isHexFrame) {
-            throw AppException("服务器生成指令失败（$method），请稍后重试")
+            // 命令名只进诊断日志（调用方记了阶段），上屏只给中文结论。
+            throw AppException("服务器生成指令失败，请稍后重试")
         }
         return frame
     }
@@ -1399,7 +1374,7 @@ class WanxiaoClient(
         val isHexFrame = frame.length >= 8 && frame.length % 2 == 0 &&
             frame.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         if (!isHexFrame || r1 == null || asString(r1).isEmpty()) {
-            throw AppException("服务器生成指令失败（GetKey），请稍后重试")
+            throw AppException("服务器生成指令失败，请稍后重试")
         }
         return frame to r1
     }
@@ -1451,13 +1426,13 @@ class WanxiaoClient(
         val res = waterInvoke(ctx, "getWaterParam", JSONObject())
         throwIfBathFailed(res, "获取洗浴限额失败，请稍后重试")
         val limit = HotWaterLimit(
-            maxFareFen = asDouble(res.opt("water_maxopfare")).toInt(),
-            maxTimeMinutes = asDouble(res.opt("water_maxtime")).toInt(),
+            maxFareFen = asDouble(bathField(res, "water_maxopfare")).toInt(),
+            maxTimeMinutes = asDouble(bathField(res, "water_maxtime")).toInt(),
         )
         return Triple(
             limit,
-            asString(res.opt("bluetooth_withhold")),
-            asString(res.opt("bluetooth_paycode")),
+            asString(bathField(res, "bluetooth_withhold")),
+            asString(bathField(res, "bluetooth_paycode")),
         )
     }
 

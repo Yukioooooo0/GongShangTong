@@ -184,7 +184,9 @@ struct BathLimit: Equatable {
 
 /// 平台已绑定的蓝牙水控终端（GetWaterTermList 的 rec 一行）。
 struct BathDevice: Identifiable, Equatable {
-    var id: String          // 平台记录 ID（EditWaterTerm 删除/改名用）
+    var platformId: String  // 平台记录 ID（EditWaterTerm 删除/改名用，可为空）
+    /// SwiftUI 身份：平台 ID 可能为空/重复，拼终端码防 ForEach 身份冲突。
+    var id: String { "\(platformId)|\(termName)" }
     var termName: String    // TERMNAME：设备显示的 6 位终端码，蓝牙广播名 BT<termName>
     var poscode: String     // POSCODE：终端编号（原样保留，连接后以 GetKey 应答为准）
     var memo: String        // MEMO：备注名，可为空

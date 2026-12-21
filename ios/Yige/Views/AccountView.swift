@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// 右上角账号按钮：各 Tab 共用，点击打开「账号」页。
 struct AccountButton: View {
@@ -108,6 +110,7 @@ struct AccountView: View {
     @State private var checkingUpdate = false
     @State private var availableUpdate: UpdateInfo?
     @State private var updateMessage: UpdateMessage?
+    @State private var showDiagnosticLog = false
 
     /// 手动检查的中文结果提示（已是最新 / 检查失败）。
     private struct UpdateMessage: Identifiable {
@@ -463,40 +466,89 @@ struct AccountView: View {
     // MARK: - 版本更新
 
     private var updateSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            sectionHeader(icon: "arrow.down.circle", title: "版本更新")
-            HStack(spacing: 10) {
-                Text("当前版本")
-                    .font(.subheadline)
-                    .foregroundStyle(Tokens.textSecondary)
-                Spacer()
-                Text(UpdateService.currentVersion)
-                    .font(.headline)
-                    .monospacedDigit()
-                    .foregroundStyle(Tokens.textPrimary)
-            }
-            Button {
-                Task { await checkUpdateManually() }
-            } label: {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    if checkingUpdate {
-                        ProgressView()
-                            .tint(Tokens.primary)
-                    }
-                    Text(checkingUpdate ? "正在检查…" : "检查更新")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Tokens.primary)
+                    sectionHeader(icon: "arrow.down.circle", title: "版本更新")
+                    Spacer()
+                    githubLink
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 11)
-                .background(Tokens.primary.opacity(0.1),
-                            in: RoundedRectangle(cornerRadius: 14))
+                HStack(spacing: 10) {
+                    Text("当前版本")
+                        .font(.subheadline)
+                        .foregroundStyle(Tokens.textSecondary)
+                    Spacer()
+                    Text(UpdateService.currentVersion)
+                        .font(.headline)
+                        .monospacedDigit()
+                        .foregroundStyle(Tokens.textPrimary)
+                }
+                Button {
+                    Task { await checkUpdateManually() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if checkingUpdate {
+                            ProgressView()
+                                .tint(Tokens.primary)
+                        }
+                        Text(checkingUpdate ? "正在检查…" : "检查更新")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Tokens.primary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Tokens.primary.opacity(0.1),
+                                in: RoundedRectangle(cornerRadius: 14))
+                }
+                .disabled(checkingUpdate)
+                .opacity(checkingUpdate ? 0.6 : 1)
             }
-            .disabled(checkingUpdate)
-            .opacity(checkingUpdate ? 0.6 : 1)
+            .padding(16)
+            .yigeCard()
+            diagnosticLogRow
         }
-        .padding(16)
-        .yigeCard()
+    }
+
+    /// 版本卡右上角：GitHub 图标 + 小字，点开项目仓库。
+    @ViewBuilder
+    private var githubLink: some View {
+        // 常量地址也不强解包：解析失败就不显示入口，绝不崩。
+        if let url = URL(string: "https://github.com/Yukioooooo0/GongShangTong") {
+        Link(destination: url) {
+            HStack(spacing: 6) {
+                GitHubMark()
+                    .fill(Tokens.textPrimary)
+                    .frame(width: 22, height: 21.6)
+                Text("喜欢可以点个 Star")
+                    .font(.caption)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(Tokens.textSecondary)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("在 GitHub 上给工商通点个 Star")
+        }
+    }
+
+    /// 洗浴诊断日志的唯一入口：版本卡下方小字，低调不打扰。
+    private var diagnosticLogRow: some View {
+        HStack {
+            Spacer()
+            Button {
+                showDiagnosticLog = true
+            } label: {
+                Label("诊断日志", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(Tokens.textTertiary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 4)
+        .sheet(isPresented: $showDiagnosticLog) {
+            BathDiagnosticLogView(bath: state.bluetoothBath)
+        }
     }
 
     /// 手动检查：有新版弹更新弹窗，已是最新/失败给中文提示，不露英文错误。
@@ -526,6 +578,95 @@ struct AccountView: View {
             Text(title)
                 .font(.headline)
                 .foregroundStyle(Tokens.textPrimary)
+        }
+    }
+}
+
+/// GitHub 官方 mark（Octocat）矢量形状：坐标取自官方 github-mark.svg
+/// 的 98×96 画布，单色填充，深浅色由填充色决定。
+private struct GitHubMark: Shape {
+    func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x / 98 * rect.width,
+                    y: rect.minY + y / 96 * rect.height)
+        }
+        var p = Path()
+        p.move(to: pt(48.854, 0))
+        p.addCurve(to: pt(0, 49.217), control1: pt(21.839, 0), control2: pt(0, 22.027))
+        p.addCurve(to: pt(33.405, 95.907), control1: pt(0, 70.973), control2: pt(13.993, 89.389))
+        p.addCurve(to: pt(36.721, 93.545), control1: pt(35.832, 96.397), control2: pt(36.721, 94.848))
+        p.addCurve(to: pt(36.641, 84.418), control1: pt(36.721, 92.404), control2: pt(36.641, 88.493))
+        p.addCurve(to: pt(20.221, 78.551), control1: pt(23.051, 87.352), control2: pt(20.221, 78.551))
+        p.addCurve(to: pt(14.801, 71.381), control1: pt(18.037, 72.847), control2: pt(14.801, 71.381))
+        p.addCurve(to: pt(15.125, 68.366), control1: pt(10.353, 68.366), control2: pt(15.125, 68.366))
+        p.addCurve(to: pt(22.648, 73.418), control1: pt(20.059, 68.692), control2: pt(22.648, 73.418))
+        p.addCurve(to: pt(36.883, 77.492), control1: pt(27.015, 80.914), control2: pt(34.052, 78.796))
+        p.addCurve(to: pt(39.957, 70.892), control1: pt(37.287, 74.314), control2: pt(38.582, 72.114))
+        p.addCurve(to: pt(17.714, 46.609), control1: pt(29.118, 69.751), control2: pt(17.714, 65.514))
+        p.addCurve(to: pt(22.728, 33.409), control1: pt(17.714, 41.231), control2: pt(19.654, 36.831))
+        p.addCurve(to: pt(23.214, 20.371), control1: pt(22.243, 32.187), control2: pt(20.544, 27.134))
+        p.addCurve(to: pt(36.64, 25.423), control1: pt(23.214, 20.371), control2: pt(27.339, 19.067))
+        p.addCurve(to: pt(48.854, 23.793), control1: pt(40.622, 24.346), control2: pt(44.729, 23.798))
+        p.addCurve(to: pt(61.067, 25.423), control1: pt(52.979, 23.793), control2: pt(57.184, 24.364))
+        p.addCurve(to: pt(74.494, 20.371), control1: pt(70.369, 19.067), control2: pt(74.494, 20.371))
+        p.addCurve(to: pt(74.979, 33.409), control1: pt(77.164, 27.134), control2: pt(75.464, 32.187))
+        p.addCurve(to: pt(79.994, 46.609), control1: pt(78.134, 36.831), control2: pt(79.994, 41.231))
+        p.addCurve(to: pt(57.67, 70.892), control1: pt(79.994, 65.514), control2: pt(68.59, 69.669))
+        p.addCurve(to: pt(60.986, 80.018), control1: pt(59.45, 72.44), control2: pt(60.986, 75.373))
+        p.addCurve(to: pt(60.906, 93.544), control1: pt(60.986, 86.618), control2: pt(60.906, 91.915))
+        p.addCurve(to: pt(64.222, 95.906), control1: pt(60.906, 94.848), control2: pt(61.796, 96.396))
+        p.addCurve(to: pt(97.627, 49.215), control1: pt(83.634, 89.386), control2: pt(97.627, 70.971))
+        p.addCurve(to: pt(48.854, 0), control1: pt(97.707, 22.027), control2: pt(75.788, 0))
+        p.closeSubpath()
+        return p
+    }
+}
+
+/// 洗浴诊断日志查看页：最近一次会话的每一步，可复制发给开发者排查。
+/// 入口只在账号页版本卡下方（洗浴卡上不放，避免打扰日常使用）。
+private struct BathDiagnosticLogView: View {
+    @ObservedObject var bath: BluetoothBathManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var logCopied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(bath.diagnosticLogText.isEmpty
+                     ? "暂无诊断日志。连接一次洗浴设备后，这里会记录最近一次会话的每一步，可复制发给开发者排查。"
+                     : bath.diagnosticLogText)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .onChange(of: bath.diagnosticLogText) { _, _ in
+                // 日志在查看期间更新了，旧的「已复制」不再成立。
+                logCopied = false
+            }
+            .navigationTitle("洗浴诊断日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(logCopied ? "已复制" : "复制") {
+                        // 日志含终端码/余额：只进本机剪贴板（不经 Handoff
+                        // 同步到其他设备），10 分钟后自动过期。
+                        UIPasteboard.general.setItems(
+                            [[UTType.plainText.identifier:
+                                bath.diagnosticLogText]],
+                            options: [
+                                .localOnly: true,
+                                .expirationDate:
+                                    Date().addingTimeInterval(600),
+                            ])
+                        logCopied = true
+                    }
+                    .disabled(bath.diagnosticLogText.isEmpty)
+                }
+            }
         }
     }
 }

@@ -74,6 +74,7 @@ import com.yukioooooo0.yige.ui.PrimaryButton
 import com.yukioooooo0.yige.ui.formatMoney
 import java.math.BigDecimal
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -132,6 +133,8 @@ fun RechargeSheet(state: AppState, onDismiss: () -> Unit) {
         scope.launch {
             try {
                 gateway = state.rechargeGateway()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 gatewayError = e.userFacingMessage()
             } finally {
@@ -164,8 +167,10 @@ fun RechargeSheet(state: AppState, onDismiss: () -> Unit) {
                         arrived = true
                         break
                     }
+                } catch (e: CancellationException) {
+                    verifying = false
+                    throw e
                 } catch (e: Exception) {
-                    if (e.userFacingMessage() == null) break
                     // 查询失败继续下一轮；都失败按暂未查到到账提示。
                 }
             }
@@ -199,6 +204,8 @@ fun RechargeSheet(state: AppState, onDismiss: () -> Unit) {
                     resultTitle = "充值已到账"
                     resultMessage = "校园卡当前余额 ${formatMoney(balance.total)}。"
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // 自动核对失败不打扰，手动「完成」还会再核对。
             } finally {
@@ -383,14 +390,17 @@ fun RechargeSheet(state: AppState, onDismiss: () -> Unit) {
                         // 避免付款后无从判断是否到账（此时订单尚未创建）。
                         balanceBefore = try {
                             state.refreshBalanceOnly().total
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            if (e.userFacingMessage() == null) throw e
                             alertMessage =
                                 "暂时查不到当前校园卡余额，请稍后重试再充值"
                             return@launch
                         }
                         externalAppOpened = false
                         checkout = state.createRechargeOrder(gw, text)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         alertMessage = e.userFacingMessage()
                     } finally {
@@ -456,9 +466,14 @@ private fun RechargeCheckoutDialog(
     var externalReturned by remember { mutableStateOf(false) }
     val webViewHolder = remember { mutableStateOf<WebView?>(null) }
 
-    // 直接是外部 scheme（alipays:// 等）时不进 WebView，交系统打开。
-    val externalUrl = (checkout as? RechargeCheckout.Url)?.url
-        ?.takeIf { !isHttpUrl(it) }
+    // 直接是外部 scheme（alipays:// 等）时不进 WebView，交系统打开；
+    // 表单 action 是外部 scheme 同理（postUrl/loadUrl 不走
+    // shouldOverrideUrlLoading，塞进 WebView 只会报未知 scheme）。
+    val externalUrl = when (checkout) {
+        is RechargeCheckout.Url -> checkout.url
+        is RechargeCheckout.Form -> checkout.action
+        is RechargeCheckout.Html -> null
+    }?.takeIf { !isHttpUrl(it) }
 
     LaunchedEffect(checkout) {
         if (externalUrl != null) {
@@ -591,6 +606,24 @@ private fun RechargeCheckoutDialog(
                         color = t.textSecondary, fontSize = 14.sp,
                     )
                     Spacer(Modifier.height(20.dp))
+                    if (pageError != null) {
+                        PrimaryButton("重新打开支付应用", onClick = {
+                            val targetUrl = externalUrl
+                            if (targetUrl != null) {
+                                pageError = null
+                                externalLaunched = true
+                                onExternalLaunched()
+                                if (!openExternalUrl(
+                                        context, targetUrl, webViewHolder.value,
+                                    )
+                                ) {
+                                    pageError =
+                                        "未找到可打开支付的应用，请确认已安装后重试"
+                                }
+                            }
+                        })
+                        Spacer(Modifier.height(12.dp))
+                    }
                     PrimaryButton("完成，核对到账", onClick = onFinish)
                 }
             } else {
@@ -609,6 +642,10 @@ private fun RechargeCheckoutDialog(
                                         "Chrome/110.0.5481.154 Mobile Safari/537.36 " +
                                         "Wanxiao/5.8.9 Wmxy/5.8.37"
                                 settings.javaScriptEnabled = true
+                                // 收银台 window.open 拉起支付页时走
+                                // onCreateWindow 在当前页打开，不丢页面。
+                                settings.setSupportMultipleWindows(true)
+                                settings.javaScriptCanOpenWindowsAutomatically = true
                                 settings.domStorageEnabled = true
                                 settings.loadWithOverviewMode = true
                                 settings.useWideViewPort = true
@@ -709,13 +746,14 @@ private fun RechargeCheckoutDialog(
                                 loadCheckout(checkout)
                             }
                         },
+                        onRelease = { webView ->
+                            if (webViewHolder.value === webView) {
+                                webViewHolder.value = null
+                            }
+                            webView.stopLoading()
+                            webView.destroy()
+                        },
                     )
-                }
-                DisposableEffect(Unit) {
-                    onDispose {
-                        webViewHolder.value?.destroy()
-                        webViewHolder.value = null
-                    }
                 }
             }
         }

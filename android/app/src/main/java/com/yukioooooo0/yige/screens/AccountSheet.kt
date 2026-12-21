@@ -1,7 +1,9 @@
 package com.yukioooooo0.yige.screens
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,7 +32,6 @@ import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Shower
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -48,12 +49,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.yukioooooo0.yige.R
 import com.yukioooooo0.yige.data.AppState
 import com.yukioooooo0.yige.data.LeaveCredential
 import com.yukioooooo0.yige.data.LeaveNotifier
@@ -369,45 +372,50 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
         }
         Spacer(Modifier.height(14.dp))
 
-        // ---- 洗浴诊断日志 ----
-        YigeCard {
-            Column {
-                SectionHeader(Icons.Filled.Shower, "洗浴诊断日志")
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(t.background)
-                        .clickable { showBathDiagnostics = true }
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "查看最近一次洗浴记录",
-                            color = t.textPrimary, fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            "连接/下单/开阀每一步的状态，可复制",
-                            color = t.textSecondary, fontSize = 13.sp,
-                        )
-                    }
-                    Icon(
-                        Icons.Filled.ChevronRight, contentDescription = "洗浴诊断日志",
-                        tint = t.textTertiary, modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-
         // ---- 检查更新 ----
         YigeCard {
             Column {
-                SectionHeader(Icons.Filled.SystemUpdate, "关于")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.SystemUpdate, contentDescription = null, tint = t.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "关于", color = t.textPrimary, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                try {
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse(
+                                                "https://github.com/Yukioooooo0/GongShangTong",
+                                            ),
+                                        ),
+                                    )
+                                } catch (e: Exception) {
+                                    alertMessage = "无法打开浏览器，请稍后重试。"
+                                }
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_github_mark),
+                            contentDescription = "GitHub 仓库",
+                            tint = t.textPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            "喜欢可以点个 Star",
+                            color = t.textSecondary, fontSize = 12.sp,
+                        )
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 val (_, currentVersionName) = UpdateChecker.currentVersion(context)
                 Row(
@@ -454,6 +462,16 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
                 )
             }
         }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "诊断日志",
+            color = t.textTertiary, fontSize = 12.sp,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { showBathDiagnostics = true }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        )
     }
 
     if (showLogoutConfirm) {
