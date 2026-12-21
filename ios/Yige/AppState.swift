@@ -210,7 +210,7 @@ final class AppState: ObservableObject {
                 return
             } catch {
                 AppLog.shared.logError(module: "热水", action: "加载热水信息",
-                                       error: retryError)
+                                       error: error)
                 hotWaterError = error.userFacingMessage
             }
         }
@@ -407,7 +407,7 @@ final class AppState: ObservableObject {
                 } catch {
                     AppLog.shared.logError(module: "完美校园",
                                            action: "静默重登后刷新",
-                                           error: retryError)
+                                           error: error)
                     if let wanxiao = error as? WanxiaoError,
                        wanxiao.isAuthExpired {
                         markSessionExpired()
