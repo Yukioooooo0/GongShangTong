@@ -51,6 +51,8 @@ struct TodayView: View {
                         .monospacedDigit()
                         .foregroundStyle(Tokens.textSecondary)
                 }
+                // 校园卡充值入口（余额旁）：未登录完美校园不显示。
+                RechargeEntryButton()
                 AccountButton()
             }
         }

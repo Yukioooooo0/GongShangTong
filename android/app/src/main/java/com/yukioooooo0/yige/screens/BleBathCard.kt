@@ -11,8 +11,10 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,10 +22,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bluetooth
@@ -45,9 +51,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -72,6 +81,7 @@ import kotlin.math.roundToInt
  * 已绑定设备点按连接，输 6 位终端码绑定新设备；开阀/结束/删除/余额
  * 不足都走居中确认弹窗；蓝牙权限与开关问题给中文引导。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BleBathCard(state: AppState) {
     val t = LocalTokens.current
@@ -89,6 +99,7 @@ fun BleBathCard(state: AppState) {
     var renameTarget by remember { mutableStateOf<BleBathDevice?>(null) }
     var renameText by remember { mutableStateOf("") }
     var localAlert by remember { mutableStateOf<String?>(null) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     // 蓝牙就绪检查：权限 → 蓝牙开关 →（旧版安卓）定位开关，过了才执行动作。
     var pendingBleAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -207,7 +218,13 @@ fun BleBathCard(state: AppState) {
 
     YigeCard {
         Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.combinedClickable(
+                    onClick = {},
+                    onLongClick = { showDiagnostics = true },
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Icon(Icons.Filled.Shower, contentDescription = null, tint = t.waterBlue)
                 Spacer(Modifier.width(8.dp))
                 Text(
@@ -307,8 +324,12 @@ fun BleBathCard(state: AppState) {
                 BleBathController.Phase.Starting -> BathBusyView(
                     statusText = controller.statusText,
                     hint = "请靠近洗浴设备，不要关闭蓝牙",
-                    actionText = null,
-                    onAction = {},
+                    actionText = if (controller.pendingLowBalance != null) {
+                        "取消"
+                    } else {
+                        null
+                    },
+                    onAction = { controller.resolveLowBalance(false) },
                 )
                 BleBathController.Phase.Using -> BathUsingView(
                     controller = controller,
@@ -321,7 +342,23 @@ fun BleBathCard(state: AppState) {
                     onAction = {},
                 )
             }
+
+            Spacer(Modifier.height(10.dp))
+            Text(
+                "诊断日志（长按标题也可打开）",
+                color = t.textTertiary, fontSize = 12.sp,
+                modifier = Modifier
+                    .clickable { showDiagnostics = true }
+                    .padding(4.dp),
+            )
         }
+    }
+
+    if (showDiagnostics) {
+        BleBathDiagnosticsDialog(
+            controller = controller,
+            onDismiss = { showDiagnostics = false },
+        )
     }
 
     // ---- 居中确认弹窗 ----
@@ -955,4 +992,86 @@ private fun BathBusyView(
         }
         Spacer(Modifier.height(6.dp))
     }
+}
+
+/**
+ * 洗浴诊断日志查看：最近一次会话（持久化，重启后仍在），可复制/清除。
+ * 内容只有命令/帧长/type/resultcode/retcode/断开状态码，
+ * 不含 R1/R2 与任何凭据，可放心发给开发者排查。
+ * 洗浴卡长按标题、卡底入口、账号页入口共用。
+ */
+@Composable
+fun BleBathDiagnosticsDialog(
+    controller: BleBathController,
+    onDismiss: () -> Unit,
+) {
+    val t = LocalTokens.current
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    val logText = controller.diagnosticLog
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("洗浴诊断日志", color = t.textPrimary, fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Column {
+                Text(
+                    "最近一次洗浴会话记录，不含密钥和凭据。",
+                    color = t.textSecondary, fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(t.background)
+                        .padding(10.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            logText.ifEmpty { "还没有记录，连接一次洗浴设备后这里会有日志。" },
+                            color = t.textSecondary, fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                        )
+                    }
+                }
+                if (copied) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("已复制到剪贴板", color = t.primary, fontSize = 13.sp)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(logText))
+                    copied = true
+                },
+                enabled = logText.isNotEmpty(),
+            ) {
+                Text("复制日志", color = t.primary)
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(
+                    onClick = {
+                        controller.clearDiagnosticLog()
+                        copied = false
+                    },
+                    enabled = logText.isNotEmpty(),
+                ) {
+                    Text("清除", color = t.brickRed)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭", color = t.textSecondary)
+                }
+            }
+        },
+        containerColor = t.card,
+        shape = RoundedCornerShape(20.dp),
+    )
 }

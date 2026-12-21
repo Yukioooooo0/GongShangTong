@@ -15,12 +15,25 @@ data class Account(
     var school: String,
     var cardNo: String,
     var outid: String? = null,
+    // 充值相关登录字段（loginnew 返回）：haveThirdPay 是否开通第三方充值、
+    // caskDesk 是否收银台模式（下单带 type:"4"）、idType 即登录返回的 type。
+    // 旧账号存档没有这三个字段，为 null；充值前静默重登补取（AppState）。
+    var haveThirdPay: Boolean? = null,
+    var caskDesk: Boolean? = null,
+    var idType: Int? = null,
 ) {
+    /** 充值字段是否齐全；缺失时充值前先静默重登补取。 */
+    val hasRechargeFields: Boolean
+        get() = haveThirdPay != null && caskDesk != null && idType != null
+
     fun toJson(): String = JSONObject().apply {
         put("mobile", mobile); put("deviceId", deviceId); put("session", session)
         put("key", key); put("token", token); put("userid", userid)
         put("name", name); put("customerid", customerid); put("school", school)
         put("cardNo", cardNo); put("outid", outid ?: JSONObject.NULL)
+        put("haveThirdPay", haveThirdPay ?: JSONObject.NULL)
+        put("caskDesk", caskDesk ?: JSONObject.NULL)
+        put("idType", idType ?: JSONObject.NULL)
     }.toString()
 
     companion object {
@@ -33,8 +46,30 @@ data class Account(
                 name = o.optString("name"), customerid = o.optInt("customerid"),
                 school = o.optString("school"), cardNo = o.optString("cardNo"),
                 outid = if (o.isNull("outid")) null else o.optString("outid").ifEmpty { null },
+                haveThirdPay = boolOrNull(o.opt("haveThirdPay")),
+                caskDesk = boolOrNull(o.opt("caskDesk")),
+                idType = intOrNull(o.opt("idType")),
             )
         } catch (e: Exception) { null }
+
+        /** 登录字段类型不一（布尔/字符串/数字都出现过），统一宽容解析；缺失为 null。 */
+        fun boolOrNull(value: Any?): Boolean? = when (value) {
+            is Boolean -> value
+            is Number -> value.toInt() != 0
+            is String -> when (value.trim().lowercase()) {
+                "true", "1" -> true
+                "false", "0" -> false
+                else -> null
+            }
+            else -> null
+        }
+
+        fun intOrNull(value: Any?): Int? = when (value) {
+            is Number -> value.toInt()
+            is String -> value.trim().toIntOrNull()
+                ?: value.trim().toDoubleOrNull()?.toInt()
+            else -> null
+        }
     }
 }
 
@@ -55,6 +90,38 @@ data class LeaveCredential(val studentId: String, val password: String) {
 data class CardBalance(val mainFare: Double, val subsidyFare: Double) {
     val total: Double get() = mainFare + subsidyFare
     // 注意：lastFareDate 是后端刷新时间，不是消费时间，不展示（文档 P1）。
+}
+
+// ---- 校园卡充值（第三方支付，只走银盛 H5 一条线）----
+
+/**
+ * 充值渠道（SY_CZ_NEW001 的 gateways 项）。gatewayName 是接口原样名称
+ * （如「银盛H5」），界面不改名；下单时 gateway_id/gateway_type/
+ * isPrepay/popupflag 原样回传。
+ */
+data class RechargeGateway(
+    val gatewayId: String,
+    val gatewayName: String,
+    val gatewayType: String,
+    val payType: String,
+    val isPrepay: Boolean,
+    val popupflag: Boolean,
+)
+
+/**
+ * 下单（SY_CZ002）后解析出的收银台入口，形态不定，三种都接：
+ * 直接链接、表单（action + 字段）、整段 HTML 表单页。
+ * 链接可能是 https 收银台，也可能是 alipays:// 等外部 scheme，
+ * 由界面层决定 WebView 打开还是交系统打开。
+ */
+sealed interface RechargeCheckout {
+    data class Url(val url: String) : RechargeCheckout
+    data class Form(
+        val action: String,
+        val method: String,
+        val fields: List<Pair<String, String>>,
+    ) : RechargeCheckout
+    data class Html(val html: String) : RechargeCheckout
 }
 
 data class Meter(
@@ -161,8 +228,16 @@ data class BleBathDevice(
     val displayName: String get() = memo.ifEmpty { "洗浴设备 $termName" }
 }
 
-/** 蓝牙开阀下单结果（WaterPayRequest）：totermdata 写终端，oddfareFen 卡余额（分）。 */
-data class BleBathOrder(val totermdata: String, val oddfareFen: Int)
+/**
+ * 蓝牙开阀下单结果（WaterPayRequest）：totermdata 写终端，oddfareFen 卡余额（分）。
+ * retcode/oddfareRaw 只进诊断日志（核对服务端单位口径），不上屏。
+ */
+data class BleBathOrder(
+    val totermdata: String,
+    val oddfareFen: Int,
+    val retcode: String = "",
+    val oddfareRaw: String = "",
+)
 
 data class HotWaterStatus(
     val opresult: String,
@@ -274,6 +349,12 @@ data class EliminateDetail(
 // ---- 错误（全 App 统一中文出口，英文/内部标记绝不上屏）----
 
 open class AppException(message: String) : Exception(message)
+
+/**
+ * 带服务端业务码（retcode 等）的错误：message 是上屏中文文案，
+ * code 只进诊断日志，不上屏（内部标记不上 UI 的既有规则）。
+ */
+class ServerCodeException(message: String, val code: String) : AppException(message)
 
 /**
  * 完美校园登录失效（code 100600 通用失效码：被其他设备顶掉/token 过期）。

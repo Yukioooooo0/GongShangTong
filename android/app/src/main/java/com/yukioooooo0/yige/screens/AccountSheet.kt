@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Shower
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -82,6 +83,7 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var showClearLeaveConfirm by remember { mutableStateOf(false) }
     var alertMessage by remember { mutableStateOf<String?>(null) }
+    var showBathDiagnostics by remember { mutableStateOf(false) }
     val updateController = rememberUpdateController()
 
     Column(
@@ -367,6 +369,41 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
         }
         Spacer(Modifier.height(14.dp))
 
+        // ---- 洗浴诊断日志 ----
+        YigeCard {
+            Column {
+                SectionHeader(Icons.Filled.Shower, "洗浴诊断日志")
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(t.background)
+                        .clickable { showBathDiagnostics = true }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "查看最近一次洗浴记录",
+                            color = t.textPrimary, fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "连接/下单/开阀每一步的状态，可复制",
+                            color = t.textSecondary, fontSize = 13.sp,
+                        )
+                    }
+                    Icon(
+                        Icons.Filled.ChevronRight, contentDescription = "洗浴诊断日志",
+                        tint = t.textTertiary, modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
         // ---- 检查更新 ----
         YigeCard {
             Column {
@@ -453,6 +490,12 @@ fun AccountSheet(state: AppState, onDismiss: () -> Unit, onLogin: () -> Unit) {
         InfoAlert(title = "提示", message = message, onDismiss = { alertMessage = null })
     }
     UpdateDialogs(updateController)
+    if (showBathDiagnostics) {
+        BleBathDiagnosticsDialog(
+            controller = state.bleBath,
+            onDismiss = { showBathDiagnostics = false },
+        )
+    }
 }
 
 @Composable

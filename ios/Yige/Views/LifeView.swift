@@ -191,6 +191,8 @@ struct LifeView: View {
                 if balance.total < 10 {
                     StatusPill(text: "余额偏低", color: Tokens.amber)
                 }
+                // 校园卡充值入口：未登录完美校园不显示。
+                RechargeEntryButton()
             }
             Text(String(format: "¥%.2f", balance.total))
                 .font(.system(size: 34, weight: .bold))

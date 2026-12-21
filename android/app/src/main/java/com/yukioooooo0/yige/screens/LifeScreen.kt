@@ -1,6 +1,7 @@
 package com.yukioooooo0.yige.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +53,7 @@ import com.yukioooooo0.yige.ui.formatMoney
 @Composable
 fun LifeScreen(state: AppState, onLogin: () -> Unit) {
     val t = LocalTokens.current
+    var showRecharge by remember { mutableStateOf(false) }
     // 在组合顶层读取状态，保证变化触发重组（LazyColumn DSL 内的读取不一定被追踪）。
     val loggedIn = state.isLoggedIn
     val errorMessage = state.errorMessage
@@ -150,6 +156,20 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
                                     Spacer(Modifier.weight(1f))
                                     if (balance.total < 10) {
                                         StatusChip("余额偏低", t.amber)
+                                        Spacer(Modifier.width(8.dp))
+                                    }
+                                    // 校园卡充值入口（此卡只在已登录时出现）。
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(t.primary)
+                                            .clickable { showRecharge = true }
+                                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            "充值", color = t.onPrimary, fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
                                     }
                                 }
                                 Spacer(Modifier.height(10.dp))
@@ -169,6 +189,11 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
                 }
             }
         }
+    }
+
+    // 校园卡充值：未登录不显示入口，登录失效时自动收起。
+    if (showRecharge && loggedIn) {
+        RechargeSheet(state) { showRecharge = false }
     }
 }
 

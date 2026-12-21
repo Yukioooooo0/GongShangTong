@@ -289,6 +289,10 @@ class WanxiaoClient(
             school = asString(u.opt("customName_")),
             cardNo = cardNo,
             outid = null,
+            // 充值字段随登录保存复用（haveThirdPay/caskDesk/type）。
+            haveThirdPay = Account.boolOrNull(u.opt("haveThirdPay")),
+            caskDesk = Account.boolOrNull(u.opt("caskDesk")),
+            idType = Account.intOrNull(u.opt("type")),
         )
     }
 
@@ -319,6 +323,12 @@ class WanxiaoClient(
             session = session ?: account.session,
             key = key ?: account.key,
             token = newToken.ifEmpty { account.token },
+            // 充值字段：重登返回了就刷新，没返回保留旧值
+            // （旧存档缺失时靠这次重登补取）。
+            haveThirdPay = Account.boolOrNull(u.opt("haveThirdPay"))
+                ?: account.haveThirdPay,
+            caskDesk = Account.boolOrNull(u.opt("caskDesk")) ?: account.caskDesk,
+            idType = Account.intOrNull(u.opt("type")) ?: account.idType,
         )
     }
 
@@ -353,31 +363,38 @@ class WanxiaoClient(
 
     // ---- 校园卡余额 ----
 
+    /** 原生业务通道（servicenew.action）外层结构，data 与 dataValue 放同样内容。 */
+    private fun nativeServicePlain(
+        account: Account,
+        service: String,
+        inner: JSONObject,
+    ): JSONObject = JSONObject()
+        .put("appcode", "M002")
+        .put("customerid", account.customerid)
+        .put("data", inner)
+        .put("dataValue", inner)
+        .put("deviceId", account.deviceId)
+        .put("name", account.name)
+        .put("nfcEnable", false)
+        .put("qudao", "xiaomi")
+        .put("requestMethod", "service_iface46/servicenew.action")
+        .put("screenHeight", 1920)
+        .put("screenWidth", 1080)
+        .put("service", service)
+        .put("serviceData", service)
+        .put("systemType", "android")
+        .put("telphoneinfo", "12")
+        .put("telphonemodel", "SM-S9280")
+        .put("userid", account.userid)
+        .put("versioncode", "1050837101")
+        .put("versionname", "5.8.37")
+
     private fun balancePlain(account: Account): JSONObject {
         val inner = JSONObject()
             .put("param", JSONObject())
             .put("command", "S01004")
             .put("subAppId", "102")
-        return JSONObject()
-            .put("appcode", "M002")
-            .put("customerid", account.customerid)
-            .put("data", inner)
-            .put("dataValue", inner)
-            .put("deviceId", account.deviceId)
-            .put("name", account.name)
-            .put("nfcEnable", false)
-            .put("qudao", "xiaomi")
-            .put("requestMethod", "service_iface46/servicenew.action")
-            .put("screenHeight", 1920)
-            .put("screenWidth", 1080)
-            .put("service", "1001")
-            .put("serviceData", "1001")
-            .put("systemType", "android")
-            .put("telphoneinfo", "12")
-            .put("telphonemodel", "SM-S9280")
-            .put("userid", account.userid)
-            .put("versioncode", "1050837101")
-            .put("versionname", "5.8.37")
+        return nativeServicePlain(account, "1001", inner)
     }
 
     /** 返回余额与 outid。body 含 idNo 明文 PII：不读取、不存储、不展示（文档 P7）。 */
@@ -390,6 +407,375 @@ class WanxiaoClient(
             subsidyFare = asDouble(body.opt("subsidyFare")),
         )
         return balance to asString(body.opt("outid"))
+    }
+
+    // ---- 校园卡充值（第三方支付，只走银盛 H5；不做银行卡直充）----
+    // 查渠道 SY_CZ_NEW001 → 下单 SY_CZ002 → 解析收银台链接/表单交给界面打开。
+    // 下单只生成待支付订单，付款在收银台完成，平台收到渠道回调后才入账。
+
+    /**
+     * 查充值渠道，只取银盛 H5 一条线（渠道名接口原样，不改名）。
+     * 没有该渠道时抛中文错误，不擅自改用其他渠道。
+     */
+    suspend fun fetchRechargeGateway(account: Account): RechargeGateway {
+        if (account.haveThirdPay == false) {
+            throw AppException("当前账号未开通第三方支付充值")
+        }
+        val inner = JSONObject()
+            .put("userappcfg_id", 0)
+            .put("ver", 2)
+            .put("idType", account.idType ?: 0)
+        // 收银台模式带 type:"4"（登录字段 caskDesk）。
+        if (account.caskDesk == true) inner.put("type", "4")
+        val res = call(
+            "service_iface46/servicenew.action",
+            nativeServicePlain(account, "SY_CZ_NEW001", inner),
+        )
+        throwIfFailed(res)
+        val gateways = rechargeGateways(res)
+        if (gateways.isEmpty()) {
+            throw AppException("暂未开通充值渠道，请稍后重试")
+        }
+        return gateways.firstOrNull { it.gatewayName == "银盛H5" }
+            ?: throw AppException("暂未开通银盛H5充值渠道，请稍后重试")
+    }
+
+    /** gateways 可能在 data/body 里，data 也可能是字符串化的 JSON，逐层兜底。 */
+    private fun rechargeGateways(res: JSONObject): List<RechargeGateway> {
+        val containers = listOfNotNull(
+            res,
+            asDict(res.opt("data")),
+            asDict(res.opt("body")),
+            asDict(asDict(res.opt("data"))?.opt("data")),
+        )
+        var array: JSONArray? = null
+        for (container in containers) {
+            array = container.optJSONArray("gateways")
+                ?: asDict(container.opt("data"))?.optJSONArray("gateways")
+            if (array != null) break
+        }
+        if (array == null) {
+            // data 直接是渠道数组的形态。
+            array = res.opt("data") as? JSONArray
+        }
+        return array.mapObjects { item ->
+            fun pick(vararg names: String): String =
+                names.firstNotNullOfOrNull {
+                    asString(item.opt(it)).trim().takeIf { v -> v.isNotEmpty() }
+                } ?: ""
+            RechargeGateway(
+                // gateway_disable 的渠道不可用，id 置空靠下方 filter 剔除。
+                gatewayId = if (Account.boolOrNull(item.opt("gateway_disable")) == true) {
+                    ""
+                } else {
+                    pick("gateway_id", "gatewayId", "id")
+                },
+                gatewayName = pick("gateway_name", "gatewayName", "name"),
+                gatewayType = pick("gateway_type", "gatewayType"),
+                payType = pick("payType", "pay_type", "paytype"),
+                isPrepay = Account.boolOrNull(
+                    item.opt("isPrepay") ?: item.opt("is_prepay")
+                ) ?: false,
+                popupflag = Account.boolOrNull(
+                    item.opt("popupflag") ?: item.opt("popupFlag")
+                ) ?: false,
+            )
+        }.filter { it.gatewayId.isNotEmpty() }
+    }
+
+    /**
+     * 创建充值订单（真实生成待支付订单，勿在测试中调用）。
+     * [amountText] 是元的字符串（如 "10"、"50.5"）；渠道字段原样回传，
+     * caskDesk 时带 type:"4"，idType 用登录返回的 type。
+     * 返回解析出的收银台入口；解析不到时抛带诊断字段清单的中文错误
+     * （只列字段名，不含签名/凭据的值，签名类字段名也不列）。
+     */
+    suspend fun createRechargeOrder(
+        account: Account,
+        gateway: RechargeGateway,
+        amountText: String,
+    ): RechargeCheckout {
+        val inner = JSONObject()
+            .put("opfare", amountText)
+            .put("gateway_id", gateway.gatewayId)
+            .put("gateway_type", gateway.gatewayType)
+            .put("userappcfg_id", 0)
+            .put("ver", 2)
+            .put("idType", account.idType ?: 0)
+            .put("isPrepay", gateway.isPrepay)
+            .put("popupflag", gateway.popupflag)
+        if (account.caskDesk == true) inner.put("type", "4")
+        val res = call(
+            "service_iface46/servicenew.action",
+            nativeServicePlain(account, "SY_CZ002", inner),
+        )
+        throwIfFailed(res)
+        return parseRechargeCheckout(res)
+            ?: throw AppException(
+                "订单已创建，但没能打开付款页面，请稍后重试；" +
+                    "如已扣款请勿重复充值，先下拉刷新核对余额。\n" +
+                    "诊断字段：" + rechargeDiagnosticFields(res)
+            )
+    }
+
+    // 收银台链接的候选字段名（按可信度排序）。回跳/通知/图标类链接
+    // 不在名单里，避免把 wx_return_url、checkBankNoUrl 当收银台打开。
+    private val rechargeUrlKeys = listOf(
+        "payUrl", "pay_url", "paymentUrl", "payment_url",
+        "cashierUrl", "cashier_url", "checkoutUrl", "checkout_url",
+        "redirectUrl", "redirect_url", "jumpUrl", "jump_url",
+        "h5Url", "h5_url", "toUrl", "to_url", "payLink", "pay_link",
+        "orderUrl", "tradeUrl", "wapUrl", "wap_url", "mwebUrl", "mweb_url",
+        "prepayUrl", "prepay_url", "gatewayUrl", "gateWayUrl",
+        "url", "link", "href",
+    )
+
+    // 表单 HTML 的候选字段名。
+    private val rechargeFormKeys = listOf(
+        "payForm", "pay_form", "formHtml", "form_html", "htmlForm",
+        "payHtml", "pay_html", "form", "html", "content",
+    )
+
+    // 表单参数集合的候选字段名（与 action/url 同层出现时组装表单）。
+    private val rechargeParamKeys = listOf(
+        "params", "param", "fields", "formData", "form_data", "dataMap",
+    )
+
+    /**
+     * 从下单响应里解析收银台入口。data/exData/extJson 层级与类型都不定
+     * （对象或字符串化 JSON，extJson 还可能再嵌一层），递归收集候选层，
+     * 再按「表单（action+参数）→ 链接 → 表单 HTML」的顺序取。
+     */
+    private fun parseRechargeCheckout(res: JSONObject): RechargeCheckout? {
+        val layers = mutableListOf<JSONObject>()
+        collectRechargeLayers(res, 0, layers)
+
+        // 1) 结构化表单：同层有 action/url 且带参数集合，
+        //    或明确的 action 与表单字段同层平铺。
+        for (layer in layers) {
+            val explicitAction = firstRechargeString(
+                layer, listOf("action", "formAction", "form_action"),
+            )
+            val action = explicitAction.ifEmpty {
+                firstRechargeString(layer, rechargeUrlKeys)
+            }
+            if (action.isEmpty() || !isRechargeUrl(action)) continue
+            var fields = rechargeParamKeys.firstNotNullOfOrNull { key ->
+                rechargeFieldsFrom(layer.opt(key)).takeIf { it.isNotEmpty() }
+            } ?: emptyList()
+            if (fields.isEmpty() && explicitAction.isNotEmpty()) {
+                // 字段与 action 平铺同层（如 extJson 里直接放支付参数）：
+                // 收同层的标量字段，排除 action/method 等元信息。
+                val meta = setOf(
+                    "action", "formAction", "form_action", "method", "formMethod",
+                )
+                fields = layer.keys().asSequence()
+                    .filter { it !in meta }
+                    .map { it to asString(layer.opt(it)) }
+                    .filter { it.second.isNotEmpty() }
+                    .toList()
+                if (fields.size < 2) continue
+            }
+            if (fields.isEmpty()) continue
+            val method = firstRechargeString(layer, listOf("method", "formMethod"))
+                .uppercase().ifEmpty { "POST" }
+            return RechargeCheckout.Form(action, method, fields)
+        }
+
+        // 2) 直接链接（https 收银台或 alipays:// 等外部 scheme），
+        //    值里混着说明文字/百分号编码时也把链接抠出来。
+        for (key in rechargeUrlKeys) {
+            for (layer in layers) {
+                extractRechargeUrl(asString(layer.opt(key)))?.let {
+                    return RechargeCheckout.Url(it)
+                }
+            }
+        }
+        // 2b) 兜底：键名含 url/link/href/pay 的字符串值（回跳/通知/
+        //     图标类除外），里面有链接或表单就认。
+        val nonPayKeys = setOf(
+            "wx_return_url", "returnUrl", "return_url", "callbackUrl",
+            "callback_url", "notifyUrl", "notify_url", "gateway_icon",
+            "icon", "checkBankNoUrl", "sign", "signature",
+        )
+        for (layer in layers) {
+            for (key in layer.keys()) {
+                if (key in nonPayKeys) continue
+                val lower = key.lowercase()
+                if (!listOf("url", "link", "href", "pay").any { lower.contains(it) }) {
+                    continue
+                }
+                val value = asString(layer.opt(key))
+                extractRechargeUrl(value)?.let {
+                    return RechargeCheckout.Url(it)
+                }
+            }
+        }
+
+        // 3) 表单 HTML：能解析出 action+字段就组装表单，否则整段交给 WebView。
+        for (key in rechargeFormKeys) {
+            for (layer in layers) {
+                val raw = asString(layer.opt(key)).trim()
+                if (raw.isEmpty()) continue
+                val html = decodeRechargeHtml(raw)
+                if (!html.contains("<form", ignoreCase = true)) continue
+                parseRechargeFormHtml(html)?.let { return it }
+                return RechargeCheckout.Html(html)
+            }
+        }
+        return null
+    }
+
+    /**
+     * 递归收集可能藏收银台的层：顶层、data、exData/extData、body、
+     * extJson（可再嵌套），以及字符串化 JSON 的值。深度封顶防环。
+     */
+    private fun collectRechargeLayers(
+        obj: JSONObject,
+        depth: Int,
+        out: MutableList<JSONObject>,
+    ) {
+        if (depth > 4 || out.size > 40) return
+        out.add(obj)
+        val nestedKeys = listOf(
+            "data", "exData", "extData", "exdata", "body",
+            "extJson", "ext_json", "extendInfo", "extendedInfo", "payInfo",
+        )
+        for (key in nestedKeys) {
+            asDict(obj.opt(key))?.let { collectRechargeLayers(it, depth + 1, out) }
+        }
+        // 其他字符串化 JSON 值（如 params 里包了一层）也展开一层看看。
+        for (key in obj.keys()) {
+            if (key in nestedKeys) continue
+            val value = obj.opt(key)
+            if (value is String && value.trimStart().startsWith("{")) {
+                asDict(value)?.let { collectRechargeLayers(it, depth + 1, out) }
+            }
+        }
+    }
+
+    private fun firstRechargeString(obj: JSONObject, keys: List<String>): String =
+        keys.firstNotNullOfOrNull {
+            asString(obj.opt(it)).trim().takeIf { v -> v.isNotEmpty() }
+        } ?: ""
+
+    /** 表单参数集合的三种形态：对象、字符串化 JSON、[{name/key, value}] 数组。 */
+    private fun rechargeFieldsFrom(value: Any?): List<Pair<String, String>> {
+        asDict(value)?.let { dict ->
+            return dict.keys().asSequence()
+                .map { it to asString(dict.opt(it)) }
+                .filter { it.second.isNotEmpty() }
+                .toList()
+        }
+        val array = value as? JSONArray ?: return emptyList()
+        return array.mapObjects { item ->
+            val name = firstRechargeString(item, listOf("name", "key", "field"))
+            name to asString(item.opt("value"))
+        }.filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+    }
+
+    /** 收银台链接形态：http(s) 或支付类外部 scheme；相对路径/纯文本不算。 */
+    private fun isRechargeUrl(value: String): Boolean {
+        val v = value.trim()
+        if (v.isEmpty() || v.contains(' ') || v.contains('<')) return false
+        val lower = v.lowercase()
+        return lower.startsWith("https://") || lower.startsWith("http://") ||
+            lower.startsWith("alipays://") || lower.startsWith("alipay://") ||
+            lower.startsWith("weixin://") || lower.startsWith("wxpay://") ||
+            lower.startsWith("intent://")
+    }
+
+    /**
+     * 从字符串值里抠收银台链接：直达链接、百分号编码链接、
+     * 混在说明文字里的链接（取第一个）都认。
+     */
+    private fun extractRechargeUrl(raw: String): String? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        if (isRechargeUrl(text)) return text.replace(" ", "%20")
+        val decoded = try {
+            java.net.URLDecoder.decode(text, "UTF-8").trim()
+        } catch (e: Exception) {
+            text
+        }
+        if (decoded != text && isRechargeUrl(decoded)) return decoded
+        for (scheme in listOf("https://", "http://", "alipays://", "alipay://")) {
+            val index = text.lowercase().indexOf(scheme)
+            if (index < 0) continue
+            val tail = text.substring(index)
+            val end = tail.indexOfFirst {
+                it.isWhitespace() || it == '"' || it == '\'' || it == '<' || it == '>'
+            }
+            val candidate = if (end < 0) tail else tail.substring(0, end)
+            if (isRechargeUrl(candidate)) return candidate
+        }
+        return null
+    }
+
+    /** 表单 HTML 可能是实体转义或 URL 编码过的，先还原再解析。 */
+    private fun decodeRechargeHtml(raw: String): String {
+        var html = raw
+        if (html.contains("%3C", ignoreCase = true)) {
+            html = try {
+                java.net.URLDecoder.decode(html, "UTF-8")
+            } catch (e: Exception) {
+                html
+            }
+        }
+        return html
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
+    /** 解析 <form action method> 与其中的 input 字段；解析不全返回 null。 */
+    private fun parseRechargeFormHtml(html: String): RechargeCheckout.Form? {
+        val formTag = Regex(
+            "<form\\b[^>]*>", RegexOption.IGNORE_CASE,
+        ).find(html)?.value ?: return null
+        fun attr(tag: String, name: String): String {
+            val match = Regex(
+                "$name\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))",
+                RegexOption.IGNORE_CASE,
+            ).find(tag) ?: return ""
+            return (match.groupValues[1].ifEmpty { match.groupValues[2] }
+                .ifEmpty { match.groupValues[3] }).trim()
+        }
+        val action = decodeRechargeHtml(attr(formTag, "action"))
+        if (!isRechargeUrl(action)) return null
+        val method = attr(formTag, "method").uppercase().ifEmpty { "POST" }
+        val fields = Regex("<input\\b[^>]*>", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .map { attr(it.value, "name") to decodeRechargeHtml(attr(it.value, "value")) }
+            .filter { it.first.isNotEmpty() }
+            .toList()
+        if (fields.isEmpty()) return null
+        return RechargeCheckout.Form(action, method, fields)
+    }
+
+    /**
+     * 诊断字段清单：只列字段路径名，签名/凭据类字段连名字都不列，
+     * 值一律不带（防把 sign/token 等带到界面上）。
+     */
+    private fun rechargeDiagnosticFields(res: JSONObject): String {
+        val sensitive = listOf(
+            "sign", "token", "session", "key", "secret", "password",
+            "credential", "auth", "cookie",
+        )
+        val fields = mutableListOf<String>()
+        fun walk(obj: JSONObject, prefix: String, depth: Int) {
+            if (depth > 3 || fields.size >= 60) return
+            for (key in obj.keys()) {
+                if (fields.size >= 60) return
+                val lower = key.lowercase()
+                if (sensitive.any { lower.contains(it) }) continue
+                val path = if (prefix.isEmpty()) key else "$prefix.$key"
+                fields.add(path)
+                asDict(obj.opt(key))?.let { walk(it, path, depth + 1) }
+            }
+        }
+        walk(res, "", 0)
+        return if (fields.isEmpty()) "无" else fields.joinToString("、")
     }
 
     // ---- 智慧水电 H5 ----
@@ -942,37 +1328,117 @@ class WanxiaoClient(
             contentType = "application/x-www-form-urlencoded;charset=UTF-8",
         )
         val jj = parseJSON(data) as? JSONObject ?: throw malformed()
-        // 文档说响应直接是结果对象；个别部署可能仍包一层 body，两种都接。
-        if (jj.has("result") || jj.has("type") || jj.has("R1")) return jj
-        return asDict(jj.opt("body")) ?: jj
+        // 文档说响应直接是结果对象；个别部署可能仍包一层 body
+        // （{"result":200,"message":...,"body":{...}}，同 getWaterParam
+        // 实测外壳）。外壳的 result 是数字状态码、帧 result 是 16 进制
+        // 字符串：有 body 且顶层 result 不是帧字符串、顶层也没有
+        // type/R1 时必须解 body，否则会把状态码 200 当帧写给终端、
+        // 或把 type 读成 0 导致开阀应答永远对不上号。
+        val body = asDict(jj.opt("body"))
+        if (body != null) {
+            val topResult = jj.opt("result")
+            val topIsFrame = topResult is String &&
+                topResult.length >= 8 &&
+                topResult.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            if (!topIsFrame && !jj.has("type") && !jj.has("R1")) return body
+        }
+        return jj
     }
 
-    /** 取云端出帧（result 字段的 16 进制帧）；拿不到帧按服务器错误抛中文。 */
+    /**
+     * customerid 等标识：纯数字时按整数传（与 iOS/H5 parseInt 后的值
+     * 一致），非纯数字原样传字符串。安卓此前一律传字符串，下单等
+     * 接口若按整数校验会直接 retcode 失败。
+     */
+    private fun idValue(raw: String): Any =
+        raw.toLongOrNull() ?: raw
+
+    /** 业务字段防御式查找：顶层 → data → body（外壳层级不一）。 */
+    private fun bathField(res: JSONObject, name: String): Any? {
+        if (res.has(name) && !res.isNull(name)) return res.opt(name)
+        asDict(res.opt("data"))?.let {
+            if (it.has(name) && !it.isNull(name)) return it.opt(name)
+        }
+        asDict(res.opt("body"))?.let {
+            if (it.has(name) && !it.isNull(name)) return it.opt(name)
+        }
+        return null
+    }
+
+    /**
+     * 取云端出帧（result 字段的 16 进制帧）；拿不到合法帧按服务器
+     * 错误抛中文，文案带命令名以便与下单/断开失败区分。
+     */
     suspend fun blueFrame(method: String, extra: JSONObject): String {
         val res = blueInvoke(method, extra)
         val frame = asString(res.opt("result")).trim()
-        if (frame.isEmpty()) throw AppException("服务器出现错误，请稍后重试")
+        val isHexFrame = frame.length >= 8 && frame.length % 2 == 0 &&
+            frame.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        if (!isHexFrame) {
+            throw AppException("服务器生成指令失败（$method），请稍后重试")
+        }
         return frame
     }
 
     /**
-     * 解析终端通知整帧。R1/R2 原样带回（类型不限于字符串）；
-     * R2 未知时（GetKey 应答解析前）不带该键。
+     * GetKey：取认证帧与 R1（R1 原样保留类型，之后每条命令带回）。
+     * customer_code 传字符串、customerid 纯数字按整数（同 iOS）。
+     */
+    suspend fun bathGetKey(
+        customerCode: String,
+        customerid: String,
+    ): Pair<String, Any?> {
+        val res = blueInvoke(
+            "GetKey",
+            JSONObject()
+                .put("customer_code", customerCode)
+                .put("customerid", idValue(customerid)),
+        )
+        val frame = asString(res.opt("result")).trim()
+        val r1 = res.opt("R1")
+        val isHexFrame = frame.length >= 8 && frame.length % 2 == 0 &&
+            frame.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        if (!isHexFrame || r1 == null || asString(r1).isEmpty()) {
+            throw AppException("服务器生成指令失败（GetKey），请稍后重试")
+        }
+        return frame to r1
+    }
+
+    /**
+     * 解析终端通知整帧。R1/R2 原样带回（类型不限于字符串），
+     * 未知时传空串、键始终带上。
      */
     suspend fun blueNotiResult(dataHex: String, r1: Any?, r2: Any?): JSONObject {
-        val extra = JSONObject().put("data", dataHex)
-        if (r1 != null) extra.put("R1", r1)
-        if (r2 != null && asString(r2).isNotEmpty()) extra.put("R2", r2)
+        // R1/R2 键始终带上（未知时空串，同 iOS/H5）：缺键时云端
+        // 可能直接解帧失败，type=1 认证应答就永远解析不出来。
+        val extra = JSONObject()
+            .put("data", dataHex)
+            .put("R1", r1 ?: "")
+            .put("R2", r2 ?: "")
         return blueInvoke("GetNotiResult", extra)
     }
 
-    /** retcode 判定：100 成功；失败只透传中文 retmsg/message。 */
-    private fun throwIfBathFailed(res: JSONObject, fallback: String) {
-        val retcode = asString(res.opt("retcode"))
-        if (retcode.isEmpty() || retcode == "100") return
-        val message = asString(res.opt("retmsg"))
-            .ifEmpty { asString(res.opt("message")) }
-        throw AppException(if (message.containsChinese()) message else fallback)
+    /**
+     * retcode 判定：100 成功；失败透传中文 retmsg/message，
+     * retcode 只进诊断日志（ServerCodeException.code），不上屏。
+     * [requireRetcode] 时 retcode 缺失也算失败（下单必须明确成功，
+     * 不能拿不到 retcode 就把空 totermdata 当成功往下走）。
+     */
+    private fun throwIfBathFailed(
+        res: JSONObject,
+        fallback: String,
+        requireRetcode: Boolean = false,
+    ) {
+        val retcode = asString(bathField(res, "retcode"))
+        if (retcode == "100") return
+        if (retcode.isEmpty() && !requireRetcode) return
+        val message = asString(bathField(res, "retmsg"))
+            .ifEmpty { asString(bathField(res, "message")) }
+            .ifEmpty { asString(bathField(res, "msg")) }
+        throw ServerCodeException(
+            if (message.containsChinese()) message else fallback,
+            retcode.ifEmpty { "缺失" },
+        )
     }
 
     /**
@@ -1003,7 +1469,7 @@ class WanxiaoClient(
         val res = waterInvoke(
             ctx, "GetWaterTermList",
             JSONObject()
-                .put("customerid", customerid)
+                .put("customerid", idValue(customerid))
                 .put("timestamp", System.currentTimeMillis()),
         )
         throwIfBathFailed(res, "获取洗浴设备失败，请稍后重试")
@@ -1046,20 +1512,27 @@ class WanxiaoClient(
         val extra = JSONObject()
             .put("optype", optype)
             .put("poscode", poscodeDecimal)
-            .put("customerid", customerid)
+            .put("customerid", idValue(customerid))
             .put("outid", ctx.outid)
             .put("memo", memo)
             .put("timestamp", System.currentTimeMillis())
         val idNumber = id.toLongOrNull()
         if (idNumber != null) extra.put("id", idNumber) else extra.put("id", id)
         val res = waterInvoke(ctx, "EditWaterTerm", extra)
-        return asDouble(res.opt("retcode")).toInt() to
-            asString(res.opt("retmsg")).ifEmpty { asString(res.opt("message")) }
+        return asDouble(bathField(res, "retcode")).toInt() to
+            asString(bathField(res, "retmsg"))
+                .ifEmpty { asString(bathField(res, "message")) }
     }
 
     /**
      * 蓝牙开阀下单（WaterPayRequest）：返回给终端的 totermdata 与卡余额（分）。
-     * poscode/randomnum 是 16 进制字符串转成的十进制整数（调用方换算）。
+     * poscode/randomnum 是 16 进制字符串转成的十进制整数（调用方换算）；
+     * customerid 纯数字按整数传（同 iOS）。retcode 必须明确为 100，
+     * 失败透传服务端 retmsg（不再笼统报断开/服务器异常）。
+     * oddfare 文档口径是分（整数）；若服务端实际回元的小数
+     * （如 "3.22"，同 zfbgetcustoddfare 口径），按元换算成分，
+     * 避免余额显示成 ¥0.03、余额校验判断失真。原始值随结果返回
+     * 供诊断日志核对口径。
      */
     suspend fun bathPayRequest(
         ctx: WaterH5Context,
@@ -1076,7 +1549,7 @@ class WanxiaoClient(
             ctx, "WaterPayRequest",
             JSONObject()
                 .put("order_mode", "bluetoothwater")
-                .put("customerid", customerid)
+                .put("customerid", idValue(customerid))
                 .put("acccode", 216)
                 .put("scene_info", "蓝牙水控ant_mini")
                 .put("out_trade_no", outTradeNo)
@@ -1085,12 +1558,27 @@ class WanxiaoClient(
                 .put("poscode", poscodeDecimal)
                 .put("randomnum", randomnumDecimal),
         )
-        throwIfBathFailed(res, "下单失败，请重试")
-        val totermdata = asString(res.opt("totermdata"))
-        if (totermdata.isEmpty()) throw malformed()
+        throwIfBathFailed(res, "下单失败，请重试", requireRetcode = true)
+        val totermdata = asString(bathField(res, "totermdata"))
+        if (totermdata.isEmpty()) {
+            throw ServerCodeException(
+                "下单失败：服务器没有返回开阀数据，请重试",
+                asString(bathField(res, "retcode")),
+            )
+        }
+        val oddfareRaw = bathField(res, "oddfare")
+        val oddfareValue = asDouble(oddfareRaw)
+        val oddfareFen = if (oddfareValue % 1.0 != 0.0) {
+            // 非整数只能是元口径（分口径必为整数）。
+            kotlin.math.round(oddfareValue * 100).toInt()
+        } else {
+            oddfareValue.toInt()
+        }
         return BleBathOrder(
             totermdata = totermdata,
-            oddfareFen = asDouble(res.opt("oddfare")).toInt(),
+            oddfareFen = oddfareFen,
+            retcode = asString(bathField(res, "retcode")),
+            oddfareRaw = asString(oddfareRaw),
         )
     }
 
@@ -1100,7 +1588,7 @@ class WanxiaoClient(
             ctx, "WaterPayCommit",
             JSONObject().put("bluetooth_data", record),
         )
-        val retcode = asString(res.opt("retcode"))
+        val retcode = asString(bathField(res, "retcode"))
         return retcode == "100" || retcode == "300"
     }
 
@@ -1117,7 +1605,7 @@ class WanxiaoClient(
             ctx, "uploadAlertMsg",
             JSONObject()
                 .put("poscode", poscodeDecimal)
-                .put("customerid", customerid)
+                .put("customerid", idValue(customerid))
                 .put("typeid", typeid)
                 .put(
                     "opdt",

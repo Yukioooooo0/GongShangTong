@@ -58,6 +58,21 @@ final class WanxiaoClient {
         return ""
     }
 
+    /// 布尔字段可能是 Bool / 数字 / "true"/"false" 字符串（P3），
+    /// 缺失或无法识别返回 nil（与明确的 false 区分，充值字段靠它判补取）。
+    static func asBool(_ value: Any?) -> Bool? {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        if let s = value as? String {
+            switch s.lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     // MARK: - HTTP
 
     func request(_ urlString: String, method: String = "GET",
@@ -207,7 +222,11 @@ final class WanxiaoClient {
             customerid: Int(Self.asDouble(u["customId"])),
             school: Self.asString(u["customName_"]),
             cardNo: cardNo,
-            outid: nil)
+            outid: nil,
+            haveThirdPay: Self.asBool(u["haveThirdPay"]),
+            caskDesk: Self.asBool(u["caskDesk"]),
+            rechargeIdType: u["type"] == nil
+                ? nil : Int(Self.asDouble(u["type"])))
     }
 
     /// token 静默重登（无需短信）。100600 为通用登录失效（P4）。
@@ -244,6 +263,16 @@ final class WanxiaoClient {
         account.key = key ?? account.key
         let newToken = Self.asString(u["token"])
         if !newToken.isEmpty { account.token = newToken }
+        // 充值字段随每次静默重登刷新（旧账号缺失时靠这里补齐）。
+        if let value = Self.asBool(u["haveThirdPay"]) {
+            account.haveThirdPay = value
+        }
+        if let value = Self.asBool(u["caskDesk"]) {
+            account.caskDesk = value
+        }
+        if u["type"] != nil {
+            account.rechargeIdType = Int(Self.asDouble(u["type"]))
+        }
         return true
     }
 
@@ -260,9 +289,10 @@ final class WanxiaoClient {
 
     // MARK: - 校园卡余额
 
-    private func balancePlain(account: Account) -> [String: Any] {
-        let inner: [String: Any] = ["param": [String: Any](), "command": "S01004", "subAppId": "102"]
-        return [
+    /// servicenew.action 外层结构：data 与 dataValue 放同样内容。
+    private func servicePlain(account: Account, service: String,
+                              inner: [String: Any]) -> [String: Any] {
+        [
             "appcode": "M002",
             "customerid": account.customerid,
             "data": inner,
@@ -274,8 +304,8 @@ final class WanxiaoClient {
             "requestMethod": "service_iface46/servicenew.action",
             "screenHeight": 1920,
             "screenWidth": 1080,
-            "service": "1001",
-            "serviceData": "1001",
+            "service": service,
+            "serviceData": service,
             "systemType": "android",
             "telphoneinfo": "12",
             "telphonemodel": "SM-S9280",
@@ -283,6 +313,12 @@ final class WanxiaoClient {
             "versioncode": "1050837101",
             "versionname": "5.8.37",
         ]
+    }
+
+    private func balancePlain(account: Account) -> [String: Any] {
+        servicePlain(account: account, service: "1001", inner: [
+            "param": [String: Any](), "command": "S01004", "subAppId": "102",
+        ])
     }
 
     /// 返回余额与 outid。body 含 idNo 明文 PII：不读取、不存储、不展示（P7）。
@@ -298,6 +334,306 @@ final class WanxiaoClient {
             mainFare: Self.asDouble(body["mainFare"]),
             subsidyFare: Self.asDouble(body["subsidyFare"]))
         return (balance, Self.asString(body["outid"]))
+    }
+
+    // MARK: - 校园卡充值（第三方渠道：SY_CZ_NEW001 查渠道 → SY_CZ002 下单）
+
+    /// 查第三方充值渠道。idType 用登录返回的 type，caskDesk 时带 type:"4"。
+    func fetchRechargeGateways(account: Account) async throws -> [RechargeGateway] {
+        var inner: [String: Any] = [
+            "userappcfg_id": 0,
+            "ver": 2,
+            "idType": account.rechargeIdType ?? 0,
+        ]
+        if account.caskDesk == true { inner["type"] = "4" }
+        let res = try await call(
+            "service_iface46/servicenew.action",
+            plain: servicePlain(account: account,
+                                service: "SY_CZ_NEW001", inner: inner))
+        try Self.throwIfFailed(res)
+        // gateways 在 data 里，data 可能是字典也可能是 JSON 字符串。
+        var raw: [[String: Any]] = []
+        for container in [Self.asDict(res["data"]), Self.asDict(res["body"]), res] {
+            if let list = container?["gateways"] as? [[String: Any]] {
+                raw = list
+                break
+            }
+        }
+        return raw.compactMap { item in
+            let gatewayId = Self.asString(item["gateway_id"])
+            guard !gatewayId.isEmpty else { return nil }
+            if Self.asBool(item["gateway_disable"]) == true { return nil }
+            let name = Self.asString(item["gateway_name"])
+            let icon = Self.asString(item["gateway_icon"])
+            return RechargeGateway(
+                gatewayId: gatewayId,
+                // 渠道名用接口返回原样，不改名不加后缀；为空才兜底。
+                name: name.isEmpty ? "充值渠道" : name,
+                gatewayType: Self.asString(item["gateway_type"]),
+                payType: Self.asString(item["payType"]),
+                isPrepay: Self.asBool(item["isPrepay"]) ?? false,
+                popupFlag: Self.asBool(item["popupflag"]) ?? false,
+                iconURL: icon.hasPrefix("http") ? URL(string: icon) : nil)
+        }
+    }
+
+    /// 创建充值订单（真实待支付订单，只在用户居中弹窗确认金额后调用）。
+    /// amountText 为元字符串（如 "10"、"50.5"）。下单后解析 H5 收银台
+    /// 链接/表单；解析不到抛 RechargeError.noPayTarget，诊断只有字段名。
+    func createRechargeOrder(account: Account, gateway: RechargeGateway,
+                             amountText: String) async throws -> RechargeOrder {
+        var inner: [String: Any] = [
+            "opfare": amountText,
+            "gateway_id": gateway.gatewayId,
+            "gateway_type": gateway.gatewayType,
+            "userappcfg_id": 0,
+            "ver": 2,
+            "idType": account.rechargeIdType ?? 0,
+            "isPrepay": gateway.isPrepay,
+            "popupflag": gateway.popupFlag,
+        ]
+        if account.caskDesk == true { inner["type"] = "4" }
+        let res = try await call(
+            "service_iface46/servicenew.action",
+            plain: servicePlain(account: account,
+                                service: "SY_CZ002", inner: inner))
+        try Self.throwIfFailed(res)
+        let fields = Self.diagnosticFieldPaths(res)
+        guard let target = Self.parsePayTarget(res) else {
+            // 只记字段名清单，不记签名全文/凭据/字段值。
+            NSLog("校园卡充值下单未解析到付款链接，响应字段：%@",
+                  fields.joined(separator: ", "))
+            throw RechargeError.noPayTarget(
+                diagnostic: fields.joined(separator: "、"))
+        }
+        return RechargeOrder(target: target, diagnosticFields: fields)
+    }
+
+    /// 响应字段名路径清单（诊断用）：只收集键名，JSON 字符串字段
+    /// 展开一层看内嵌键名，绝不收集任何值。
+    static func diagnosticFieldPaths(_ value: Any, prefix: String = "",
+                                     depth: Int = 0) -> [String] {
+        guard depth <= 4 else { return [] }
+        var paths: [String] = []
+        if let dict = value as? [String: Any] {
+            for key in dict.keys.sorted() {
+                let path = prefix.isEmpty ? key : "\(prefix).\(key)"
+                paths.append(path)
+                if paths.count >= 100 { break }
+                if let nested = dict[key] {
+                    paths.append(contentsOf: diagnosticFieldPaths(
+                        nested, prefix: path, depth: depth + 1))
+                }
+                if paths.count >= 100 { break }
+            }
+        } else if let list = value as? [Any], let first = list.first {
+            paths.append(contentsOf: diagnosticFieldPaths(
+                first, prefix: prefix + "[]", depth: depth + 1))
+        } else if let str = value as? String,
+                  let dict = asDict(str) {
+            paths.append(contentsOf: diagnosticFieldPaths(
+                dict, prefix: prefix, depth: depth + 1))
+        }
+        return Array(paths.prefix(100))
+    }
+
+    // MARK: 下单响应解析（收银台链接/表单，字段形态未实测，尽量兼容）
+
+    private static let payURLKeys = [
+        "payUrl", "pay_url", "paymentUrl", "payment_url",
+        "cashierUrl", "cashier_url", "checkoutUrl", "checkout_url",
+        "redirectUrl", "redirect_url", "jumpUrl", "jump_url",
+        "h5Url", "h5_url", "toUrl", "to_url", "payLink", "orderUrl",
+        "tradeUrl", "wapUrl", "gatewayUrl", "gateWayUrl",
+        "url", "link", "href",
+    ]
+    private static let payHTMLKeys = [
+        "formHtml", "form_html", "payHtml", "pay_html", "payForm",
+        "pay_form", "form", "html", "bodyHtml",
+    ]
+    /// 回跳/通知/图标类链接不是收银台，解析时跳过。
+    private static let nonPayKeys: Set<String> = [
+        "wx_return_url", "returnUrl", "return_url", "callbackUrl",
+        "callback_url", "notifyUrl", "notify_url", "gateway_icon",
+        "icon", "checkBankNoUrl", "sign", "signature",
+    ]
+
+    /// 在下单响应里找付款目标：优先 exData，再 data，再顶层；
+    /// extJson 等内嵌 JSON 字符串递归展开。
+    static func parsePayTarget(_ res: [String: Any]) -> RechargePayTarget? {
+        for key in ["exData", "data"] {
+            if let value = res[key],
+               let target = searchPayTarget(value, depth: 0) {
+                return target
+            }
+        }
+        return searchPayTarget(res, depth: 0)
+    }
+
+    private static func searchPayTarget(_ value: Any,
+                                        depth: Int) -> RechargePayTarget? {
+        guard depth <= 6 else { return nil }
+        if let str = value as? String {
+            return payTarget(fromString: str, depth: depth)
+        }
+        if let list = value as? [Any] {
+            for item in list {
+                if let target = searchPayTarget(item, depth: depth + 1) {
+                    return target
+                }
+            }
+            return nil
+        }
+        guard let dict = value as? [String: Any] else { return nil }
+
+        // url + params 形态（银盛 H5 常见）：拼自动提交表单 POST，
+        // 不能只打开裸 url 丢掉参数。
+        if let form = formTarget(from: dict) { return form }
+
+        // 已知链接字段优先。
+        for key in payURLKeys where !nonPayKeys.contains(key) {
+            if let str = dict[key] as? String,
+               let target = payTarget(fromString: str, depth: depth + 1) {
+                return target
+            }
+        }
+        // 已知表单/HTML 字段。
+        for key in payHTMLKeys {
+            if let str = dict[key] as? String,
+               let target = payTarget(fromString: str, depth: depth + 1) {
+                return target
+            }
+        }
+        // 内嵌容器优先递归（extJson/exData/payInfo 等）。
+        for key in ["extJson", "exData", "ext_json", "payInfo", "payData",
+                    "payParams", "orderInfo", "params", "param", "data",
+                    "info", "result"] {
+            if let nested = dict[key],
+               let target = searchPayTarget(nested, depth: depth + 1) {
+                return target
+            }
+        }
+        // 兜底：键名含 url/link/href 的链接、含 html/form 的表单，
+        // 以及任意嵌套字典/JSON 字符串。
+        for (key, nested) in dict where !nonPayKeys.contains(key) {
+            let lower = key.lowercased()
+            if let str = nested as? String {
+                if lower.contains("url") || lower.contains("link")
+                    || lower.contains("href")
+                    || lower.contains("html") || lower.contains("form")
+                    || lower.contains("pay") {
+                    if let target = payTarget(fromString: str,
+                                              depth: depth + 1) {
+                        return target
+                    }
+                }
+            } else if nested is [String: Any] || nested is [Any] {
+                if let target = searchPayTarget(nested, depth: depth + 1) {
+                    return target
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 字符串形态：表单 HTML / JSON / 直达链接 / 百分号编码链接 /
+    /// 混在文本里的链接，都尽量认出来。
+    private static func payTarget(fromString raw: String,
+                                  depth: Int) -> RechargePayTarget? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, depth <= 6 else { return nil }
+        if text.lowercased().contains("<form") {
+            return .html(wrapFormHTML(text))
+        }
+        if text.hasPrefix("{") || text.hasPrefix("["),
+           let data = text.data(using: .utf8),
+           let obj = try? parseJSON(data) {
+            return searchPayTarget(obj, depth: depth + 1)
+        }
+        if let url = directURL(text) { return .url(url) }
+        if let decoded = text.removingPercentEncoding, decoded != text,
+           let url = directURL(decoded.trimmingCharacters(
+            in: .whitespacesAndNewlines)) {
+            return .url(url)
+        }
+        // 文本里嵌着链接（如 extJson 是带链接的说明串）：取第一个。
+        for scheme in ["https://", "http://", "alipays://", "alipay://"] {
+            if let range = text.range(of: scheme) {
+                let tail = text[range.lowerBound...]
+                let end = tail.firstIndex {
+                    $0.isWhitespace || $0 == "\"" || $0 == "'"
+                        || $0 == "<" || $0 == ">"
+                } ?? tail.endIndex
+                if let url = directURL(String(tail[..<end])) {
+                    return .url(url)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func directURL(_ text: String) -> URL? {
+        let lower = text.lowercased()
+        let schemes = ["https://", "http://", "alipays://", "alipay://",
+                       "weixin://", "wxpay://"]
+        guard schemes.contains(where: { lower.hasPrefix($0) }) else {
+            return nil
+        }
+        let encoded = text.replacingOccurrences(of: " ", with: "%20")
+        return URL(string: encoded)
+    }
+
+    /// {url/action, params/param/formData/fields:{...}} → 自动提交表单。
+    private static func formTarget(from dict: [String: Any])
+        -> RechargePayTarget? {
+        var action: String?
+        for key in payURLKeys + ["action"] where !nonPayKeys.contains(key) {
+            if let str = dict[key] as? String,
+               str.lowercased().hasPrefix("http") {
+                action = str
+                break
+            }
+        }
+        guard let action else { return nil }
+        for key in ["params", "param", "formData", "fields", "formFields"] {
+            guard let params = asDict(dict[key]), !params.isEmpty else {
+                continue
+            }
+            let inputs = params.keys.sorted().compactMap { name -> String? in
+                let value = params[name]
+                let text: String
+                if let s = value as? String { text = s }
+                else if let n = value as? NSNumber { text = n.stringValue }
+                else { return nil }
+                return "<input type=\"hidden\" name=\"\(htmlEscaped(name))\""
+                    + " value=\"\(htmlEscaped(text))\">"
+            }.joined()
+            guard !inputs.isEmpty else { continue }
+            let form = "<form id=\"pay\" method=\"post\""
+                + " action=\"\(htmlEscaped(action))\">\(inputs)</form>"
+            return .html(wrapFormHTML(form))
+        }
+        return nil
+    }
+
+    private static func wrapFormHTML(_ body: String) -> String {
+        if body.lowercased().contains("<html") { return body }
+        return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,"
+            + " initial-scale=1\"></head><body>"
+            + "<p style=\"font-family:-apple-system,sans-serif;"
+            + "color:#666;text-align:center;margin-top:40px\">"
+            + "正在打开付款页面…</p>"
+            + body
+            + "<script>var f=document.forms[0];if(f){f.submit();}</script>"
+            + "</body></html>"
+    }
+
+    private static func htmlEscaped(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
     }
 
     // MARK: - 智慧水电 H5

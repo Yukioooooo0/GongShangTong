@@ -120,10 +120,12 @@ extension WanxiaoClient {
     }
 
     /// 蓝牙开阀下单：拿 totermdata（给终端的下单数据）和 oddfare（余额，分）。
+    /// 失败一律带「下单失败」前缀 + 服务端 retmsg，与蓝牙断开/开阀失败区分；
+    /// retcode 一并返回供诊断日志记录（不含 totermdata 原文）。
     func bathWaterPayRequest(_ ctx: WaterH5Context, customerid: String,
                              poscodeHex: String,
                              authenticationRandomHex: String)
-        async throws -> (orderData: String, balanceFen: Int) {
+        async throws -> (orderData: String, balanceFen: Int, retcode: Int) {
         let now = Date()
         let stamp = DateFormatter()
         stamp.dateFormat = "yyyyMMddHHmmss"
@@ -145,16 +147,28 @@ extension WanxiaoClient {
             "poscode": Self.intFromHex(poscodeHex),
             "randomnum": Self.intFromHex(authenticationRandomHex),
         ])
-        guard Self.retcode(res) == 100 else {
+        let code = Self.retcode(res)
+        guard code == 100 else {
+            let retmsg = Self.serverMessage(res, fallback: "")
             throw WanxiaoError.server(
                 code: Self.asString(res["retcode"]),
-                message: Self.serverMessage(res, fallback: "下单失败，请重试"))
+                message: retmsg.isEmpty ? "下单失败，请重试"
+                                        : "下单失败：\(retmsg)")
         }
         let orderData = Self.asString(res["totermdata"])
         guard !orderData.isEmpty else {
-            throw WanxiaoError.malformed("WaterPayRequest 无 totermdata")
+            throw WanxiaoError.server(
+                code: Self.asString(res["retcode"]),
+                message: "下单失败：服务器未返回开阀数据，请重试")
         }
-        return (orderData, Int(Self.asDouble(res["oddfare"]).rounded()))
+        // oddfare 缺失时 asDouble 会给 0，误报「余额 0 请充值」；缺失按
+        // 下单数据不完整处理。oddfare 单位分，字符串/数字都认。
+        guard res["oddfare"] != nil else {
+            throw WanxiaoError.server(
+                code: Self.asString(res["retcode"]),
+                message: "下单失败：服务器未返回余额，请重试")
+        }
+        return (orderData, Int(Self.asDouble(res["oddfare"]).rounded()), code)
     }
 
     /// 上传终端消费记录。retcode 100/300 视为成功，其他抛错。
@@ -221,6 +235,13 @@ extension WanxiaoClient {
         let frame = Self.asString(res["result"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !frame.isEmpty else {
+            // 服务端若带了中文 retmsg/message 原样透出（调用方再加阶段前缀），
+            // 没有才按响应异常处理；method 名只进诊断日志，不上屏。
+            let retmsg = Self.serverMessage(res, fallback: "")
+            if !retmsg.isEmpty {
+                throw WanxiaoError.server(
+                    code: Self.asString(res["retcode"]), message: retmsg)
+            }
             throw WanxiaoError.malformed("blueInvokFront \(method) 无 result 帧")
         }
         return frame

@@ -13,6 +13,13 @@ struct Account: Codable {
     var school: String
     var cardNo: String
     var outid: String?
+    // 校园卡第三方充值（登录响应 user 对象）：haveThirdPay 是否开通、
+    // caskDesk 收银台模式（下单带 type:"4"）、type 卡类型（下单 idType）。
+    // 全部可选：旧版本存下的账号没有这三个字段，解码不失败，
+    // 缺失时由 AppState 静默重登补取。
+    var haveThirdPay: Bool?
+    var caskDesk: Bool?
+    var rechargeIdType: Int?
 }
 
 /// 请假平台账号（存 Keychain，密码不回显、不打日志）。
@@ -26,6 +33,49 @@ struct CardBalance {
     var subsidyFare: Double
     var total: Double { mainFare + subsidyFare }
     // 注意：lastFareDate 是后端刷新时间（约 60s 节流），不是消费时间，不展示（P1）。
+}
+
+// MARK: - 校园卡充值（第三方渠道，SY_CZ_NEW001 / SY_CZ002）
+
+/// 第三方充值渠道（SY_CZ_NEW001 的 gateways 一行）。
+/// name 用接口返回原样展示，不改名、不加后缀。
+struct RechargeGateway: Identifiable, Equatable {
+    var gatewayId: String
+    var name: String
+    var gatewayType: String
+    var payType: String
+    var isPrepay: Bool
+    var popupFlag: Bool
+    var iconURL: URL?
+
+    var id: String { gatewayId + "|" + gatewayType }
+}
+
+/// 下单后打开付款的方式：H5 收银台链接，或自动提交的表单 HTML。
+enum RechargePayTarget: Equatable {
+    case url(URL)
+    case html(String)
+}
+
+/// 一次下单的结果：付款目标 + 诊断字段名清单（只有字段名，
+/// 不含签名全文/凭据，解析失败时供截图排查）。
+struct RechargeOrder {
+    var target: RechargePayTarget
+    var diagnosticFields: [String]
+}
+
+/// 充值专属错误：关联值都是已写好的中文，可直接展示。
+enum RechargeError: LocalizedError {
+    /// 下单成功但没解析出收银台链接/表单。diagnostic 只有字段名清单。
+    case noPayTarget(diagnostic: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noPayTarget:
+            return "订单已创建，但没能打开付款页面，请稍后重试；"
+                + "如已扣款请勿重复充值，先下拉刷新核对余额"
+        }
+    }
 }
 
 struct Meter {
@@ -148,13 +198,30 @@ struct BathDevice: Identifiable, Equatable {
 /// cancelled 是内部信号（用户取消连接/退出登录清理），不展示。
 enum BathError: LocalizedError {
     case message(String)
+    /// 等终端应答超时（连接可能还在，与「终端主动断开」区分展示）。
+    case terminalTimeout
+    /// 终端主动断开/写入时连接已不存在（关联值是带阶段的中文文案）。
+    case terminalDisconnected(String)
     case cancelled
 
     var errorDescription: String? {
         switch self {
         case .message(let text): return text
+        case .terminalTimeout:
+            return "等待终端应答超时，请靠近设备后重试"
+        case .terminalDisconnected(let text): return text
         case .cancelled: return "请求已取消"
         }
+    }
+
+    var isTerminalDisconnected: Bool {
+        if case .terminalDisconnected = self { return true }
+        return false
+    }
+
+    var isTerminalTimeout: Bool {
+        if case .terminalTimeout = self { return true }
+        return false
     }
 
     var isCancelled: Bool {

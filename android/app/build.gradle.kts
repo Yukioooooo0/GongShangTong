@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // 每发一版：versionCode +1、versionName 递增，并同步 GongShangTong 根目录的 version.json（见 README）。
-        versionCode = 5
-        versionName = "1.3.0"
+        versionCode = 6
+        versionName = "1.4.0"
     }
 
     buildTypes {

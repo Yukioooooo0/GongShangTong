@@ -64,6 +64,11 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     @Published private(set) var isContinue = false
     @Published private(set) var finishedAmountFen = 0
     @Published private(set) var finishedDurationSeconds = 0
+    /// 最近一次洗浴会话的诊断日志（持久化，App 重启后仍可查看/复制）。
+    /// 只记命令名、帧长度、应答 type/resultcode 与错误，
+    /// 严禁记 R1/R2、totermdata、帧原文与任何凭据/token。
+    @Published private(set) var diagnosticLogText: String =
+        UserDefaults.standard.string(forKey: "bath-diagnostic-log") ?? ""
 
     var dependenciesProvider: ((_ force: Bool) async throws -> BathDependencies)?
 
@@ -100,6 +105,23 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private var notifyWaiter: WaiterBox<Void>?
     private var writeWaiter: WaiterBox<Void>?
     private var frameWaiter: WaiterBox<Data>?
+    /// 写帧串行化：同一时刻只允许一帧在写，保活帧与开阀帧的
+    /// 分包绝不交错、writeWaiter 不被覆盖（Android 版 writeMutex 同理）。
+    private var writeGateBusy = false
+    private var writeGateQueue: [WaiterBox<Void>] = []
+    /// cleanup 时递增：旧写帧的 defer 释放不得误放新会话的写门。
+    private var writeGateEpoch = 0
+    /// 有命令帧正在等终端应答（exchange 进行中）：保活此时跳过不写，
+    /// 避免保活应答抢占开阀应答的等待队列。
+    private var exchangeActive = false
+    /// 使用中轮询的 HTTP 出帧开始时刻：看门狗在出帧期间暂停计时
+    /// （上限 15 秒），5 秒无通知只在等终端应答阶段判定。
+    private var pollFetchStartedAt: Date?
+    private var keepAliveGen = -1
+    private var keepAliveRunId = 0
+    private var keepAliveCount = 0
+    private var pollErrorCount = 0
+    private var diagnosticLines: [String] = []
 
     // 后台循环与代次（断开/取消时递增，旧异步流程自动失效）
     private var keepAliveTask: Task<Void, Never>?
@@ -241,6 +263,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         phase = .connecting
         statusText = "正在准备…"
         connectedDeviceName = "终端码 \(termcode)"
+        beginDiagnosticSession(termcode: termcode)
         do {
             let deps = try await fetchDependencies(force: false)
             try check(gen)
@@ -264,6 +287,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             try check(gen)
             statusText = "正在认证…"
             let auth = try await authenticate(deps: deps, gen: gen)
+            log("认证成功 status=\(auth.status) 限额=\(limit?.maxFareFen ?? 0)分/\(limit?.maxTimeMinutes ?? 0)分钟 代扣=\(withhold)")
             statusText = "正在检查离线记录…"
             try await uploadOfflineRecordIfNeeded(deps: deps, gen: gen)
             if bind {
@@ -313,6 +337,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             }
         } catch {
             guard gen == generation else { return }
+            logError("连接", error)
             cleanup()
             phase = .idle
             errorMessage = error.userFacingMessage
@@ -325,12 +350,15 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         let key = try await deps.client.bathGetKey(
             customerCode: customerCode, customerid: customerid)
         try check(gen)
+        log("GetKey 出帧成功 帧长=\(key.frame.count / 2)字节")
         r1 = key.r1
         r2 = ""
         let res = try await exchange(
-            frameHex: key.frame, expectedType: 1, gen: gen, timeout: 10)
+            label: "GetKey", frameHex: key.frame, expectedType: 1,
+            gen: gen, timeout: 10)
         guard Self.intField(res, "resultcode") == 0 else {
-            throw BathError.message("权限认证未通过，请稍后重试")
+            throw BathError.message(
+                "权限认证未通过（终端返回码 \(Self.intField(res, "resultcode"))），请稍后重试")
         }
         r2 = WanxiaoClient.asString(res["R2"])
         authenticationRandom = WanxiaoClient.asString(res["authenticationRandom"])
@@ -345,12 +373,14 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     /// GetLog 查离线记录：有记录先上传平台，再回执终端（type=6）。
     private func uploadOfflineRecordIfNeeded(deps: BathDependencies,
                                              gen: Int) async throws {
-        let frame = try await deps.client.blueFrame(method: "GetLog", extra: [
-            "poscode": poscode, "R1": r1, "R2": r2,
-        ])
+        let frame = try await fetchFrame(
+            deps: deps, method: "GetLog", stage: "检查离线记录", extra: [
+                "poscode": poscode, "R1": r1, "R2": r2,
+            ])
         try check(gen)
         let res = try await exchange(
-            frameHex: frame, expectedType: 2, gen: gen, timeout: 10)
+            label: "GetLog", frameHex: frame, expectedType: 2,
+            gen: gen, timeout: 10)
         guard Self.intField(res, "resultcode") == 1 else { return }
         let record = Self.recordString(res["record"])
         guard !record.isEmpty else { return }
@@ -361,13 +391,15 @@ final class BluetoothBathManager: NSObject, ObservableObject {
 
     private func sendRecordUploadResult(deps: BathDependencies,
                                         gen: Int) async throws {
-        let frame = try await deps.client.blueFrame(
-            method: "recordUploadResult", extra: [
+        let frame = try await fetchFrame(
+            deps: deps, method: "recordUploadResult", stage: "确认消费记录",
+            extra: [
                 "poscode": poscode, "uploadResult": 0, "R1": r1, "R2": r2,
             ])
         try check(gen)
         _ = try await exchange(
-            frameHex: frame, expectedType: 6, gen: gen, timeout: 10)
+            label: "recordUploadResult", frameHex: frame, expectedType: 6,
+            gen: gen, timeout: 10)
     }
 
     private func isSelf(_ terminalCustomerId: String) -> Bool {
@@ -386,23 +418,35 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     // MARK: - 开始使用（下单 → 余额校验 → 开阀）
 
     func start() async {
-        guard phase == .connectedIdle, let deps, let limit else { return }
+        guard phase == .connectedIdle, let deps else { return }
+        guard let limit else {
+            log("开始使用被拒：限额未加载")
+            errorMessage = "洗浴限额未加载，请返回重试"
+            return
+        }
         let gen = generation
         errorMessage = nil
         notice = nil
         phase = .starting
         statusText = "正在下单…"
-        stopKeepAlive()
+        // 保活贯穿下单 + 余额确认全程（与 Android 版一致）：旧版一进
+        // starting 就停保活，下单 HTTP 慢或余额弹窗等用户确认时，
+        // 终端空闲超时会主动断开，表现为「点开始使用一会蓝牙已断开」。
+        // 保活只在开阀帧真正写入前停（openValve 内），且写帧串行化 +
+        // exchange 期间跳过，不会与开阀帧交错或抢应答。
+        startKeepAlive(gen: gen)
+        log("开始使用：下单中 限额=\(limit.maxFareFen)分/\(limit.maxTimeMinutes)分钟")
         do {
             let order = try await deps.client.bathWaterPayRequest(
                 deps.ctx, customerid: customerid, poscodeHex: poscode,
                 authenticationRandomHex: authenticationRandom)
             try check(gen)
+            log("WaterPayRequest 成功 retcode=\(order.retcode) oddfare=\(order.balanceFen)分 totermdata长=\(order.orderData.count)字符")
             // 余额校验（预留代扣用户跳过）：0 提示充值，低于限额确认继续。
             if !withhold, order.balanceFen <= 0 {
                 phase = .connectedIdle
                 statusText = ""
-                startKeepAlive(gen: gen)
+                log("余额为 0，提示充值，不开阀")
                 alert = BathAlert(
                     kind: .info, title: "提示",
                     message: "您当前卡余额 \(Self.yuanText(order.balanceFen)) 元，请充值后使用")
@@ -411,6 +455,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             if !withhold, order.balanceFen < limit.maxFareFen {
                 pendingOrderData = order.orderData
                 statusText = "等待确认…"
+                log("余额 \(order.balanceFen)分 低于限额 \(limit.maxFareFen)分，弹确认弹窗（保活继续）")
                 alert = BathAlert(
                     kind: .lowBalanceConfirm, title: "提示",
                     message: "余额低于单次最大消费限额，是否继续使用？"
@@ -422,40 +467,58 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         } catch let error where error.isCancellationSignal {
             return
         } catch {
-            guard gen == generation, phase == .starting else { return }
-            phase = .connectedIdle
-            statusText = ""
-            startKeepAlive(gen: gen)
-            errorMessage = error.userFacingMessage
+            handleStartFailure(error, gen: gen)
         }
     }
 
     /// 余额低于限额弹窗点了「继续使用」。
     func confirmLowBalance() async {
         guard phase == .starting, let deps,
-              let orderData = pendingOrderData else { return }
+              let orderData = pendingOrderData else {
+            log("余额确认继续被忽略：状态已变化 phase=\(phase)")
+            return
+        }
         pendingOrderData = nil
         let gen = generation
+        log("余额确认：继续使用，开阀中")
         do {
             try await openValve(orderData: orderData, deps: deps, gen: gen)
         } catch let error where error.isCancellationSignal {
             return
         } catch {
-            guard gen == generation, phase == .starting else { return }
-            phase = .connectedIdle
-            statusText = ""
-            startKeepAlive(gen: gen)
-            errorMessage = error.userFacingMessage
+            handleStartFailure(error, gen: gen)
         }
     }
 
     /// 余额低于限额弹窗点了「取消」：订单不开阀，回到空闲保活。
     func cancelLowBalance() {
         guard phase == .starting else { return }
+        log("余额确认：取消，回到空闲")
         pendingOrderData = nil
         phase = .connectedIdle
         statusText = ""
         startKeepAlive(gen: generation)
+    }
+
+    /// 开始使用失败收尾，按原因区分：终端已断开 → 清理回列表；
+    /// 下单失败/开阀失败/等应答超时但连接还在 → 回空闲可直接重试，
+    /// 不再一律报「蓝牙连接已断开」。
+    private func handleStartFailure(_ error: Error, gen: Int) {
+        guard gen == generation, phase == .starting else { return }
+        logError("开始使用", error)
+        let stillConnected = peripheral?.state == .connected
+        if (error as? BathError)?.isTerminalDisconnected == true
+            || !stillConnected {
+            cleanup()
+            phase = .idle
+            statusText = ""
+            errorMessage = error.userFacingMessage
+            return
+        }
+        phase = .connectedIdle
+        statusText = ""
+        startKeepAlive(gen: gen)
+        errorMessage = error.userFacingMessage
     }
 
     private func openValve(orderData: String, deps: BathDependencies,
@@ -464,19 +527,34 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             throw BathError.message("洗浴限额未加载，请返回重试")
         }
         statusText = "正在开阀…"
-        let frame = try await deps.client.blueFrame(method: "GetOrderno", extra: [
-            "poscode": poscode,
-            "limitTime": WanxiaoClient.hex4(limit.maxTimeMinutes),
-            "limitMoney": WanxiaoClient.hex4(limit.maxFareFen),
-            "orderData": orderData,
-            "R1": r1, "R2": r2,
-        ])
+        // GetOrderno 出帧是 HTTP，期间保活照常；帧到手、真正写终端前
+        // 才停保活，避免保活帧与开阀帧交错/保活应答抢 type=3 等待。
+        let frame = try await fetchFrame(
+            deps: deps, method: "GetOrderno", stage: "开阀", extra: [
+                "poscode": poscode,
+                "limitTime": WanxiaoClient.hex4(limit.maxTimeMinutes),
+                "limitMoney": WanxiaoClient.hex4(limit.maxFareFen),
+                "orderData": orderData,
+                "R1": r1, "R2": r2,
+            ])
         try check(gen)
-        let res = try await exchange(
-            frameHex: frame, expectedType: 3, gen: gen, timeout: 10)
-        guard Self.intField(res, "resultcode") == 0 else {
-            throw BathError.message("开阀失败，请稍后重试")
+        stopKeepAlive()
+        let res: [String: Any]
+        do {
+            res = try await exchange(
+                label: "GetOrderno", frameHex: frame, expectedType: 3,
+                gen: gen, timeout: 10)
+        } catch let error as BathError where error.isTerminalTimeout {
+            // 开阀帧已写入但应答没回来：终端可能已出水，不能简单重试下单。
+            throw BathError.message(
+                "开阀应答超时：若已出水请断开重连查看使用状态，否则请重试")
         }
+        let resultCode = Self.intField(res, "resultcode")
+        guard resultCode == 0 else {
+            throw BathError.message(
+                "开阀失败（终端返回码 \(resultCode)），请稍后重试")
+        }
+        log("开阀成功，进入使用中轮询")
         amountFen = 0
         consumptionStart = nil
         sessionStartedAt = Date()
@@ -491,21 +569,74 @@ final class BluetoothBathManager: NSObject, ObservableObject {
 
     // MARK: - 使用中轮询 / 保活 / 超时看门狗
 
+    /// 空闲保活：每 4 秒一帧 keepConnecting，空闲与 starting
+    /// （下单/余额确认/GetOrderno 出帧）期间都跑，开阀帧写入前才停。
+    /// 周期按「上次写完起 4 秒」补偿 HTTP 出帧耗时，旧版固定睡 4 秒
+    /// 再出帧，实际间隔 4 秒+HTTP，逼近终端空闲断开阈值。
+    /// 已在跑（同代次）时重复调用不重置计时。
     private func startKeepAlive(gen: Int) {
+        if keepAliveTask != nil, keepAliveGen == gen { return }
         stopKeepAlive()
+        keepAliveGen = gen
+        keepAliveRunId += 1
+        let runId = keepAliveRunId
         keepAliveTask = Task { [weak self] in
+            // 自行退出时清引用，否则幂等判断会挡住同代次重启。
+            defer {
+                if let self, self.keepAliveRunId == runId {
+                    self.keepAliveTask = nil
+                    self.keepAliveGen = -1
+                }
+            }
+            var delaySeconds = 4.0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delaySeconds * 1_000_000_000))
                 guard let self, !Task.isCancelled,
                       gen == self.generation,
-                      self.phase == .connectedIdle,
+                      self.phase == .connectedIdle
+                        || self.phase == .starting,
                       let deps = self.deps else { return }
-                // 保活帧写失败不单独报错：真断开时断开回调会统一提示。
-                if let frame = try? await deps.client.blueFrame(
-                    method: "keepConnecting", extra: [
-                        "poscode": self.poscode, "R1": self.r1, "R2": self.r2,
-                    ]) {
-                    try? await self.writeFrame(frame)
+                // 命令帧等应答期间不写保活，避免应答串扰；短等后重试。
+                if self.exchangeActive || self.writeGateBusy {
+                    delaySeconds = 1
+                    continue
+                }
+                let cycleStarted = Date()
+                do {
+                    let frame = try await deps.client.blueFrame(
+                        method: "keepConnecting", extra: [
+                            "poscode": self.poscode,
+                            "R1": self.r1, "R2": self.r2,
+                        ])
+                    // 出帧 HTTP 期间状态可能已变（开阀/断开/取消）：
+                    // 写之前必须复查，旧版不复查会把保活帧写进开阀流程。
+                    guard !Task.isCancelled, gen == self.generation,
+                          self.phase == .connectedIdle
+                            || self.phase == .starting,
+                          !self.exchangeActive else {
+                        delaySeconds = 1
+                        continue
+                    }
+                    let written = try await self.writeFrame(
+                        frame, label: "keepConnecting",
+                        gen: gen, skipIfBusy: true)
+                    if written {
+                        self.keepAliveCount += 1
+                        if self.keepAliveCount == 1
+                            || self.keepAliveCount % 15 == 0 {
+                            self.log("keepConnecting 已写第 \(self.keepAliveCount) 帧")
+                        }
+                    }
+                    let elapsed = Date().timeIntervalSince(cycleStarted)
+                    delaySeconds = max(1, 4 - elapsed)
+                } catch let error where error.isCancellationSignal {
+                    return
+                } catch {
+                    // 保活单次失败不单独报错：真断开时断开回调统一提示；
+                    // 2 秒后重试，别等满 4 秒让终端先超时。
+                    self.logError("keepConnecting", error)
+                    delaySeconds = 2
                 }
             }
         }
@@ -514,6 +645,8 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private func stopKeepAlive() {
         keepAliveTask?.cancel()
         keepAliveTask = nil
+        keepAliveGen = -1
+        keepAliveRunId += 1
     }
 
     private func startPolling(gen: Int) {
@@ -522,8 +655,14 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             while !Task.isCancelled {
                 guard let self, gen == self.generation,
                       self.phase == .using else { return }
+                let cycleStarted = Date()
                 await self.pollOnce(gen: gen)
-                try? await Task.sleep(nanoseconds: 717_000_000)
+                // 717ms 是轮询周期而非轮询间隔：扣除本轮耗时，
+                // 旧版每轮再睡满 717ms，实际周期远超文档值。
+                let elapsed = Date().timeIntervalSince(cycleStarted)
+                let rest = max(0.1, 0.717 - elapsed)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(rest * 1_000_000_000))
             }
         }
     }
@@ -531,21 +670,34 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private func pollOnce(gen: Int) async {
         guard let deps else { return }
         do {
-            let frame = try await deps.client.blueFrame(
-                method: "GetControlStatus", extra: [
-                    "poscode": poscode, "R1": r1, "R2": r2,
-                ])
+            // HTTP 出帧期间看门狗暂停（pollFetchStartedAt），
+            // 出帧慢不再误判「5 秒无通知」断开用水。
+            pollFetchStartedAt = Date()
+            let frame: String
+            do {
+                frame = try await deps.client.blueFrame(
+                    method: "GetControlStatus", extra: [
+                        "poscode": poscode, "R1": r1, "R2": r2,
+                    ])
+            } catch {
+                pollFetchStartedAt = nil
+                throw error
+            }
+            pollFetchStartedAt = nil
             try check(gen)
             guard phase == .using else { return }
             let res = try await exchange(
-                frameHex: frame, expectedType: 4, gen: gen, timeout: 5)
+                label: "GetControlStatus", frameHex: frame, expectedType: 4,
+                gen: gen, timeout: 5, quiet: true)
             guard gen == generation, phase == .using else { return }
+            pollErrorCount = 0
             let controlStatus = Self.intField(res, "waterControlStatus")
             if controlStatus != 0 {
                 // 异常：提示描述、上报平台、自动走结束流程。
                 let desc = WanxiaoClient.asString(res["waterControlStatusDesc"])
                 let message = desc.containsChineseCharacter
                     ? desc : "用水异常，已自动结束"
+                log("用水异常 waterControlStatus=\(controlStatus) \(message)")
                 try? await deps.client.bathUploadAlert(
                     deps.ctx, poscodeHex: poscode, customerid: customerid,
                     typeid: controlStatus,
@@ -564,18 +716,18 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             }
         } catch let error where error.isCancellationSignal {
             return
-        } catch let error as BathError {
-            // 5 秒等不到终端应答：按超时断开（看门狗的同一判定）。
-            if case .message(let text) = error, text == Self.timeoutMessage {
-                handleTimeout(gen: gen)
-            }
+        } catch let error as BathError where error.isTerminalTimeout {
+            // 等终端应答 5 秒超时：按无应答断开（与看门狗同一判定）。
+            handleTimeout(gen: gen)
         } catch {
             // HTTP 偶发失败不中断用水，下一轮再查；
-            // 若持续无通知，看门狗会在 5 秒后断开。
+            // 若持续无通知，看门狗会在 5 秒后断开。日志限频防刷屏。
+            pollErrorCount += 1
+            if pollErrorCount == 1 || pollErrorCount % 10 == 0 {
+                logError("GetControlStatus 第\(pollErrorCount)次", error)
+            }
         }
     }
-
-    private static let timeoutMessage = "蓝牙连接超时，已断开，请靠近设备后重试"
 
     private func startWatchdog(gen: Int) {
         watchdogTask?.cancel()
@@ -585,20 +737,29 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 guard let self, !Task.isCancelled,
                       gen == self.generation,
                       self.phase == .using else { return }
-                if Date().timeIntervalSince(self.lastNotificationAt) > 5 {
-                    self.handleTimeout(gen: gen)
-                    return
+                let now = Date()
+                guard now.timeIntervalSince(self.lastNotificationAt) > 5
+                else { continue }
+                // HTTP 出帧在途时暂停判定（上限 15 秒防 HTTP 挂死永不断开）：
+                // 5 秒无通知只应在等终端应答阶段计时。
+                if let fetchStarted = self.pollFetchStartedAt,
+                   now.timeIntervalSince(fetchStarted) <= 15 {
+                    continue
                 }
+                self.handleTimeout(gen: gen)
+                return
             }
         }
     }
 
     private func handleTimeout(gen: Int) {
         guard gen == generation, phase == .using else { return }
+        log("使用中连续 5 秒无终端通知，判定超时断开")
         cleanup()
         phase = .idle
-        errorMessage = Self.timeoutMessage
-            + "；用水记录会在下次连接时自动上传"
+        statusText = ""
+        errorMessage = "连续 5 秒未收到终端应答，已断开连接；"
+            + "用水记录会在下次连接时自动上传"
     }
 
     // MARK: - 结束使用（关阀 → 上传记录 → 回执 → 断开）
@@ -629,13 +790,14 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         do {
             try await Task.sleep(nanoseconds: 600_000_000)
             try check(gen)
-            let frame = try await deps.client.blueFrame(
-                method: "EndConsumption", extra: [
+            let frame = try await fetchFrame(
+                deps: deps, method: "EndConsumption", stage: "关阀", extra: [
                     "poscode": poscode, "R1": r1, "R2": r2,
                 ])
             try check(gen)
             let res = try await exchange(
-                frameHex: frame, expectedType: 5, gen: gen, timeout: 10)
+                label: "EndConsumption", frameHex: frame, expectedType: 5,
+                gen: gen, timeout: 10)
             var finalAmountFen = amountFen
             if Self.intField(res, "resultcode") == 1 {
                 let endAmount = Int(WanxiaoClient.asDouble(
@@ -668,6 +830,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             return
         } catch {
             guard gen == generation else { return }
+            logError("结束使用", error)
             cleanup()
             phase = .idle
             statusText = ""
@@ -689,6 +852,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     func disconnect() {
         guard phase == .connectedIdle || phase == .connecting
                 || phase == .starting else { return }
+        log("用户主动断开 phase=\(phase)")
         cleanup()
         phase = .idle
         statusText = ""
@@ -760,6 +924,14 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         writeWaiter = nil
         frameWaiter?.resume(throwing: BathError.cancelled)
         frameWaiter = nil
+        for box in writeGateQueue {
+            box.resume(throwing: BathError.cancelled)
+        }
+        writeGateQueue = []
+        writeGateBusy = false
+        writeGateEpoch += 1
+        exchangeActive = false
+        pollFetchStartedAt = nil
         expectingFrames = false
         queuedFrames = []
         rxBuffer = Data()
@@ -784,6 +956,74 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     private func check(_ gen: Int) throws {
         if Task.isCancelled || gen != generation {
             throw BathError.cancelled
+        }
+    }
+
+    // MARK: - 诊断日志（最近一次会话，持久化；严禁记密钥/凭据/帧原文）
+
+    private func beginDiagnosticSession(termcode: String) {
+        diagnosticLines = []
+        keepAliveCount = 0
+        pollErrorCount = 0
+        log("会话开始 终端码=\(termcode)")
+    }
+
+    private func log(_ text: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        diagnosticLines.append(
+            "\(formatter.string(from: Date())) \(text)")
+        if diagnosticLines.count > 500 {
+            diagnosticLines.removeFirst(diagnosticLines.count - 500)
+        }
+        diagnosticLogText = diagnosticLines.joined(separator: "\n")
+        UserDefaults.standard.set(
+            diagnosticLogText, forKey: "bath-diagnostic-log")
+    }
+
+    /// 错误进日志：中文文案 + 服务端 retcode（有才记），不记内部英文原文
+    /// 以外的敏感内容；malformed 的内部标签（如命令名）可记，便于定位。
+    private func logError(_ stage: String, _ error: Error) {
+        if error.isCancellationSignal {
+            log("\(stage) 已取消")
+            return
+        }
+        var detail = error.userFacingMessage ?? "操作失败"
+        if let wanxiao = error as? WanxiaoError {
+            switch wanxiao {
+            case .server(let code, _) where !code.isEmpty:
+                detail += " retcode=\(code)"
+            case .malformed(let label):
+                detail += " [\(label)]"
+            default:
+                break
+            }
+        }
+        log("\(stage) 失败：\(detail)")
+    }
+
+    /// 云端出帧统一入口：记命令名、耗时、帧字节数（不记帧原文），
+    /// 失败换成带阶段的中文文案（命令名只进日志，不上屏）。
+    private func fetchFrame(deps: BathDependencies, method: String,
+                            stage: String, extra: [String: Any])
+        async throws -> String {
+        let started = Date()
+        do {
+            let frame = try await deps.client.blueFrame(
+                method: method, extra: extra)
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            log("\(method) 出帧成功 帧长=\(frame.count / 2)字节 耗时=\(ms)ms")
+            return frame
+        } catch {
+            logError("\(method) 出帧", error)
+            if error.isCancellationSignal { throw error }
+            if let wanxiao = error as? WanxiaoError,
+               case .server(_, let message) = wanxiao,
+               message.containsChineseCharacter {
+                throw BathError.message("\(stage)失败：\(message)")
+            }
+            throw BathError.message("\(stage)失败：服务器出帧异常，请稍后重试")
         }
     }
 
@@ -858,6 +1098,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         if let existing = connected.first(where: {
             targetNames.contains(($0.name ?? "").lowercased())
         }) {
+            log("复用系统已连接设备 \(existing.name ?? "")")
             return existing
         }
         let box = WaiterBox<CBPeripheral>()
@@ -873,6 +1114,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             manager.stopScan()
             if scanWaiter === box { scanWaiter = nil }
             try check(gen)
+            log("扫描到设备 \(found.name ?? "")")
             return found
         } catch {
             manager.stopScan()
@@ -950,11 +1192,20 @@ final class BluetoothBathManager: NSObject, ObservableObject {
 
     // MARK: - 帧交换（写帧 → 等通知组包 → 云端解帧，按 type 对号）
 
-    private func exchange(frameHex: String, expectedType: Int,
-                          gen: Int, timeout: Double)
+    /// 写帧并等指定 type 应答。超时只计「帧写完 → 终端应答到达」，
+    /// 下单/GetOrderno 出帧等 HTTP 不在计时内；杂帧（保活应答等）
+    /// 丢弃且其解帧耗时不吃超时预算（总延长上限 5 秒）。
+    /// quiet=true 用于使用中轮询，常规成功不刷诊断日志。
+    private func exchange(label: String, frameHex: String,
+                          expectedType: Int, gen: Int, timeout: Double,
+                          quiet: Bool = false)
         async throws -> [String: Any] {
         guard let deps else { throw BathError.cancelled }
         try check(gen)
+        if exchangeActive {
+            log("\(label) exchange 与上一命令重叠（上一应答可能被抢）")
+        }
+        exchangeActive = true
         expectingFrames = true
         queuedFrames = []
         // 先登记等待器再写帧，避免终端应答太快被当成无主通知丢掉。
@@ -962,18 +1213,29 @@ final class BluetoothBathManager: NSObject, ObservableObject {
         frameWaiter = box
         defer {
             if gen == generation {
+                exchangeActive = false
                 expectingFrames = false
+                if !queuedFrames.isEmpty {
+                    log("\(label) 结束时丢弃排队杂帧 \(queuedFrames.count) 个")
+                }
                 queuedFrames = []
                 if frameWaiter === box { frameWaiter = nil }
             }
         }
         do {
-            try await writeFrame(frameHex)
+            _ = try await writeFrame(
+                frameHex, label: label, gen: gen, skipIfBusy: false,
+                quiet: quiet)
         } catch {
             box.resume(throwing: BathError.cancelled)
             throw error
         }
-        let deadline = Date().addingTimeInterval(timeout)
+        if !quiet {
+            log("\(label) 已写帧，等待 type=\(expectedType) 应答（超时 \(Int(timeout)) 秒）")
+        }
+        var deadline = Date().addingTimeInterval(timeout)
+        var extensionBudget = 5.0
+        var lastNotiError: Error?
         while true {
             let frameData: Data
             if !queuedFrames.isEmpty {
@@ -981,37 +1243,109 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             } else {
                 let remaining = deadline.timeIntervalSinceNow
                 guard remaining > 0 else {
-                    throw BathError.message(Self.timeoutMessage)
+                    log("\(label) 等 type=\(expectedType) 超时 组包缓冲=\(rxBuffer.count)字节")
+                    if let lastNotiError { throw lastNotiError }
+                    throw BathError.terminalTimeout
                 }
                 scheduleTimeout(
                     box, seconds: remaining,
-                    error: BathError.message(Self.timeoutMessage))
-                frameData = try await box.wait()
+                    error: BathError.terminalTimeout)
+                do {
+                    frameData = try await box.wait()
+                } catch let error as BathError
+                    where error.isTerminalTimeout {
+                    log("\(label) 等 type=\(expectedType) 超时 组包缓冲=\(rxBuffer.count)字节")
+                    if let lastNotiError { throw lastNotiError }
+                    throw error
+                }
             }
             try check(gen)
-            let res = try await deps.client.bathNotiResult(
-                dataHex: Self.hexString(frameData), r1: r1, r2: r2)
+            let notiStarted = Date()
+            let res: [String: Any]
+            do {
+                res = try await deps.client.bathNotiResult(
+                    dataHex: Self.hexString(frameData), r1: r1, r2: r2)
+            } catch {
+                if error.isCancellationSignal { throw error }
+                // 杂帧解帧失败不误杀本命令：记日志、延长预算、继续等；
+                // 若最终超时，把这个解帧错误报出去而非笼统超时。
+                logError("\(label) GetNotiResult（帧长\(frameData.count)字节）",
+                         error)
+                lastNotiError = error
+                let spent = Date().timeIntervalSince(notiStarted) + 1
+                let extend = min(spent, extensionBudget)
+                extensionBudget -= extend
+                deadline = deadline.addingTimeInterval(extend)
+                box = WaiterBox<Data>()
+                frameWaiter = box
+                continue
+            }
             try check(gen)
-            if Self.intField(res, "type") == expectedType {
+            let type = Self.intField(res, "type")
+            let resultCode = Self.intField(res, "resultcode")
+            if type == expectedType {
+                if !quiet {
+                    log("\(label) 应答 type=\(type) resultcode=\(resultCode) 帧长=\(frameData.count)字节")
+                }
                 return res
             }
-            // 保活等其他应答混进来时丢弃，继续等本命令的应答。
+            // 保活等其他应答混进来时丢弃，继续等本命令的应答；
+            // 解帧耗时不计入等应答超时。
+            log("\(label) 收到杂帧 type=\(type) resultcode=\(resultCode)，丢弃继续等 type=\(expectedType)")
+            let spent = Date().timeIntervalSince(notiStarted) + 1
+            let extend = min(spent, extensionBudget)
+            extensionBudget -= extend
+            deadline = deadline.addingTimeInterval(extend)
             box = WaiterBox<Data>()
             frameWaiter = box
         }
     }
 
-    /// 写帧：16 进制长度 ≤40 一次写入；更长按 32 字符切块，
-    /// 每块加 4 字节头（ff + 整帧第 8 字节 + 总包数/序号 + 本包字节数），
-    /// 间隔 100ms 依次写入。
-    private func writeFrame(_ frameHex: String) async throws {
+    /// 写帧（串行化）：16 进制长度 ≤40 一次写入；更长按 32 字符切块，
+    /// 每块加 4 字节头，间隔 100ms 依次写入。分包公式与文档逐字一致：
+    /// "ff" + 整帧[14:16] + 总包数hex + 当前包序号hex（0 起）
+    /// + 本包字节数hex(2位) + 本包数据，每包 20 字节 = 默认 MTU 载荷。
+    /// skipIfBusy=true（保活）时写门被占直接跳过返回 false，不排队
+    /// 挤到开阀帧后面；命令帧排队等写门，保证分包不交错。
+    @discardableResult
+    private func writeFrame(_ frameHex: String, label: String, gen: Int,
+                            skipIfBusy: Bool, quiet: Bool = false)
+        async throws -> Bool {
         guard let peripheral, let writeCharacteristic else {
-            throw BathError.message("蓝牙连接已断开，请靠近设备后重试")
+            throw BathError.terminalDisconnected(
+                "蓝牙连接已断开（写入时连接不存在），请重新连接")
         }
         let packets = try Self.writePackets(frameHex: frameHex)
+        if skipIfBusy, writeGateBusy || exchangeActive {
+            return false
+        }
+        let epoch = writeGateEpoch
+        if writeGateBusy {
+            let gateBox = WaiterBox<Void>()
+            writeGateQueue.append(gateBox)
+            try await gateBox.wait()
+        } else {
+            writeGateBusy = true
+        }
+        defer {
+            if epoch == writeGateEpoch {
+                if writeGateQueue.isEmpty {
+                    writeGateBusy = false
+                } else {
+                    writeGateQueue.removeFirst().resume(returning: ())
+                }
+            }
+        }
+        guard gen == generation, peripheral.state == .connected else {
+            throw BathError.terminalDisconnected(
+                "蓝牙连接已断开（写入前连接已失效），请重新连接")
+        }
+        let props = writeCharacteristic.properties
         let type: CBCharacteristicWriteType =
-            writeCharacteristic.properties.contains(.write)
-            ? .withResponse : .withoutResponse
+            props.contains(.write) ? .withResponse : .withoutResponse
+        if !quiet {
+            log("\(label) 写帧 \(packets.count)包 包长=\(packets.map { String($0.count) }.joined(separator: ","))字节 写类型=\(type == .withResponse ? "withResponse" : "withoutResponse") 特征属性=\(props.rawValue) 最大写长=\(peripheral.maximumWriteValueLength(for: type))")
+        }
         for (index, packet) in packets.enumerated() {
             if type == .withResponse {
                 let box = WaiterBox<Void>()
@@ -1020,19 +1354,28 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                                       type: type)
                 scheduleTimeout(box, seconds: 5,
                                 error: BathError.message(
-                                    "蓝牙写入失败，请靠近设备后重试"))
+                                    "蓝牙写入失败（终端未确认写入），请靠近设备后重试"))
                 do {
                     try await box.wait()
                 } catch {
                     if writeWaiter === box { writeWaiter = nil }
+                    logError("\(label) 写第\(index + 1)/\(packets.count)包",
+                             error)
                     throw error
                 }
                 if writeWaiter === box { writeWaiter = nil }
             } else {
+                // withoutResponse 写在 canSend=false 时会被系统静默丢弃，
+                // 必须等到可发再写，等不到就明确报错而非假装写成功。
                 var waited = 0
-                while !peripheral.canSendWriteWithoutResponse, waited < 20 {
+                while !peripheral.canSendWriteWithoutResponse, waited < 40 {
                     try await Task.sleep(nanoseconds: 50_000_000)
                     waited += 1
+                }
+                guard peripheral.canSendWriteWithoutResponse else {
+                    log("\(label) 写第\(index + 1)/\(packets.count)包失败：withoutResponse 通道忙")
+                    throw BathError.message(
+                        "蓝牙写入失败，请靠近设备后重试")
                 }
                 peripheral.writeValue(packet, for: writeCharacteristic,
                                       type: type)
@@ -1041,6 +1384,7 @@ final class BluetoothBathManager: NSObject, ObservableObject {
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
         }
+        return true
     }
 
     static func writePackets(frameHex: String) throws -> [Data] {
@@ -1057,6 +1401,11 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             let from = hex.index(hex.startIndex, offsetBy: start)
             let to = hex.index(from, offsetBy: min(32, hex.count - start))
             return String(hex[from..<to])
+        }
+        // 总包数/序号各占 1 个 hex 位（文档公式），超过 15 包头会错位，
+        // 宁可明确报错也不写坏帧给终端。
+        guard chunks.count <= 15 else {
+            throw BathError.message("服务器返回数据过长，无法发送，请稍后重试")
         }
         let markerStart = hex.index(hex.startIndex, offsetBy: 14)
         let marker = String(hex[markerStart..<hex.index(markerStart, offsetBy: 2)])
@@ -1084,10 +1433,18 @@ final class BluetoothBathManager: NSObject, ObservableObject {
     }
 
     /// 通知组包：一帧以 aa 开头，第 2 字节是整帧长度，收齐才交付；
-    /// 粘包/半包/噪声字节都在这里处理。
+    /// 粘包/半包/噪声字节都在这里处理。长度字节语义已由认证应答
+    /// （type=1 能正常解出）验证；半包卡住时 exchange 超时日志会带
+    /// 组包缓冲字节数，便于判断是终端没应答还是组包没收齐。
     private func ingestNotification(_ data: Data) {
         lastNotificationAt = Date()
         rxBuffer.append(data)
+        if rxBuffer.count > 512 {
+            // 长度字节被噪声污染时缓冲会无限等下去，超限清掉重新对齐。
+            log("通知组包缓冲超限（\(rxBuffer.count)字节），清空重新对齐")
+            rxBuffer = Data()
+            return
+        }
         while rxBuffer.count >= 2 {
             guard rxBuffer[rxBuffer.startIndex] == 0xAA else {
                 rxBuffer.removeFirst()
@@ -1111,21 +1468,37 @@ final class BluetoothBathManager: NSObject, ObservableObject {
             box.resume(returning: frame)
         } else if expectingFrames {
             queuedFrames.append(frame)
+        } else {
+            // 空闲保活的应答等无主帧直接丢弃，不污染下一条命令；
+            // 记一笔便于确认保活到底有没有应答帧。
+            log("收到无主通知帧 帧长=\(frame.count)字节，已丢弃")
         }
-        // 空闲保活的应答等无主帧直接丢弃，不污染下一条命令。
     }
 
-    private func handleUnexpectedDisconnect() {
+    /// 终端主动断开（didDisconnect 且非主动取消）：按阶段区分文案，
+    /// 系统错误码进日志（7=外设断开等），不再一律「蓝牙连接已断开」。
+    private func handleUnexpectedDisconnect(error: Error?) {
         guard phase == .connecting || phase == .connectedIdle
                 || phase == .starting || phase == .using
                 || phase == .ending else { return }
-        let wasUsing = phase == .using || phase == .ending
+        let stage = phase
+        let codeText = error.map {
+            " 系统错误=\(($0 as NSError).domain)/\(($0 as NSError).code)"
+        } ?? ""
+        log("终端主动断开 phase=\(stage)\(codeText)")
         cleanup()
         phase = .idle
         statusText = ""
-        errorMessage = wasUsing
-            ? "蓝牙连接已断开，用水记录会在下次连接时自动上传"
-            : "蓝牙连接已断开，请靠近设备后重试"
+        switch stage {
+        case .using, .ending:
+            errorMessage = "终端断开了蓝牙连接，用水记录会在下次连接时自动上传"
+        case .starting:
+            errorMessage = "开阀前终端断开了蓝牙连接，未出水，请重新连接后重试"
+        case .connecting:
+            errorMessage = "连接过程中终端断开了蓝牙连接，请靠近设备后重试"
+        default:
+            errorMessage = "终端断开了蓝牙连接，请重新连接"
+        }
     }
 }
 
@@ -1234,7 +1607,7 @@ extension BluetoothBathManager: CBCentralManagerDelegate {
                 intentionalDisconnect = false
                 return
             }
-            handleUnexpectedDisconnect()
+            handleUnexpectedDisconnect(error: error)
         }
     }
 }
@@ -1273,8 +1646,9 @@ extension BluetoothBathManager: CBPeripheralDelegate {
             }
             let box = discoverWaiter
             discoverWaiter = nil
-            if error == nil, writeCharacteristic != nil,
-               notifyCharacteristic != nil {
+            if error == nil, let writeCharacteristic,
+               let notifyCharacteristic {
+                log("特征发现 FF01属性=\(writeCharacteristic.properties.rawValue) FF02属性=\(notifyCharacteristic.properties.rawValue) 最大写长with=\(peripheral.maximumWriteValueLength(for: .withResponse)) without=\(peripheral.maximumWriteValueLength(for: .withoutResponse))")
                 box?.resume(returning: ())
             } else {
                 box?.resume(throwing: BathError.message(
@@ -1322,9 +1696,10 @@ extension BluetoothBathManager: CBPeripheralDelegate {
             writeWaiter = nil
             if error == nil {
                 box?.resume(returning: ())
-            } else {
+            } else if let error {
+                log("didWrite 失败 系统错误=\((error as NSError).domain)/\((error as NSError).code)")
                 box?.resume(throwing: BathError.message(
-                    "蓝牙写入失败，请靠近设备后重试"))
+                    "蓝牙写入失败（终端拒绝写入），请靠近设备后重试"))
             }
         }
     }

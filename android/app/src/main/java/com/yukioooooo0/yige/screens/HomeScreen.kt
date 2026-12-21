@@ -34,6 +34,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -151,6 +155,7 @@ internal fun YigeTextField(
 @Composable
 fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) {
     val t = LocalTokens.current
+    var showRecharge by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { state.loadHotWater() }
     // 在组合顶层读取状态，保证变化触发重组（LazyColumn DSL 内的读取不一定被追踪）。
@@ -172,7 +177,7 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
             contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            item { HomeHeader(state, onOpenAccount) }
+            item { HomeHeader(state, onOpenAccount) { showRecharge = true } }
             item { WeekStrip() }
             if (loggedIn) {
                 errorMessage?.let { error ->
@@ -201,10 +206,19 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
             item { TimelinePlaceholder() }
         }
     }
+
+    // 校园卡充值入口（余额旁）：未登录不显示，登录失效时自动收起。
+    if (showRecharge && loggedIn) {
+        RechargeSheet(state) { showRecharge = false }
+    }
 }
 
 @Composable
-private fun HomeHeader(state: AppState, onOpenAccount: () -> Unit) {
+private fun HomeHeader(
+    state: AppState,
+    onOpenAccount: () -> Unit,
+    onRecharge: () -> Unit,
+) {
     val t = LocalTokens.current
     val dateText = SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date())
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -216,8 +230,22 @@ private fun HomeHeader(state: AppState, onOpenAccount: () -> Unit) {
                     formatMoney(balance.total), color = t.textSecondary,
                     fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
                 )
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
             }
+            // 余额旁充值入口（未登录不显示）。
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(t.primary)
+                    .clickable { onRecharge() }
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    "充值", color = t.onPrimary, fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
         }
         // 头像只在首页右上角：已登录姓名首字主题色底，未登录人形图标。
         val account = state.account

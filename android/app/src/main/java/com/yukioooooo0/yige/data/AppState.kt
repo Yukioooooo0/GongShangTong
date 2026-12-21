@@ -113,6 +113,7 @@ class AppState(private val appContext: Context) {
         appContext.getSharedPreferences("yige-state", Context.MODE_PRIVATE)
 
     fun onLoggedIn(acc: Account) {
+        rechargeFieldsAttempted = false
         bleBath.reset()
         account = acc
         SecureStore.saveAccount(acc)
@@ -122,6 +123,7 @@ class AppState(private val appContext: Context) {
     }
 
     fun logout() {
+        rechargeFieldsAttempted = false
         SecureStore.clearAccount()
         account = null
         balance = null; elec = null; drinkingWater = null
@@ -318,6 +320,107 @@ class AppState(private val appContext: Context) {
         } finally {
             isRefreshing = false
         }
+    }
+
+    // ---- 校园卡充值（银盛 H5）----
+
+    /** 本次登录已试过静默重登补充值字段（补不到也不反复重登换会话）。 */
+    private var rechargeFieldsAttempted = false
+
+    /**
+     * 充值前确保登录字段齐全：旧存档缺 haveThirdPay/caskDesk/idType 时
+     * 静默重登补取并落盘；重登也补不到就按默认值继续（idType 0、
+     * 不带 type）。登录失效则落到未登录状态并抛中文错误。
+     */
+    private suspend fun ensureRechargeAccount(): Account {
+        val acc = account
+        if (acc == null || !isLoggedIn) throw AppException("请先登录完美校园")
+        if (acc.hasRechargeFields || rechargeFieldsAttempted) return acc
+        val relogged = try {
+            WanxiaoClient(null, null).relogin(acc)
+        } catch (e: WanxiaoAuthExpiredException) {
+            markSessionExpired()
+            throw e
+        }
+        // 重登成功（哪怕字段仍补不到）就不再反复重登换会话。
+        rechargeFieldsAttempted = true
+        account = relogged
+        SecureStore.saveAccount(relogged)
+        return relogged
+    }
+
+    /**
+     * 会话失效时静默重登后重试一次（查渠道可安全重试；下单只在服务端
+     * 明确报登录失效——订单未创建——时才重试，网络错误不重试防重复下单）。
+     */
+    private suspend fun <T> withRechargeRetry(
+        operation: suspend (Account) -> T,
+    ): T {
+        val acc = ensureRechargeAccount()
+        try {
+            return operation(acc)
+        } catch (e: WanxiaoAuthExpiredException) {
+            val fresh = account ?: throw e
+            val relogged = try {
+                WanxiaoClient(null, null).relogin(fresh)
+            } catch (re: WanxiaoAuthExpiredException) {
+                markSessionExpired()
+                throw re
+            }
+            account = relogged
+            SecureStore.saveAccount(relogged)
+            return operation(relogged)
+        }
+    }
+
+    /** 查银盛 H5 充值渠道（渠道名接口原样）。失败抛中文异常。 */
+    suspend fun rechargeGateway(): RechargeGateway = withRechargeRetry { acc ->
+        WanxiaoClient(acc.session, acc.key).fetchRechargeGateway(acc)
+    }
+
+    /** 创建充值订单，返回收银台入口。失败抛中文异常。 */
+    suspend fun createRechargeOrder(
+        gateway: RechargeGateway,
+        amountText: String,
+    ): RechargeCheckout = withRechargeRetry { acc ->
+        WanxiaoClient(acc.session, acc.key)
+            .createRechargeOrder(acc, gateway, amountText)
+    }
+
+    /**
+     * 只刷新校园卡余额（充值后核对到账用，不连带水电/饮用水，
+     * 免得别的接口失败把余额核对也拖垮）。会话失效时静默重登重试一次。
+     */
+    suspend fun refreshBalanceOnly(): CardBalance {
+        val acc = account
+        if (acc == null || !isLoggedIn) throw AppException("请先登录完美校园")
+        try {
+            return queryAndStoreBalance(acc)
+        } catch (e: Exception) {
+            if (e.userFacingMessage() == null) throw e
+            val relogged = try {
+                WanxiaoClient(null, null).relogin(acc)
+            } catch (re: WanxiaoAuthExpiredException) {
+                markSessionExpired()
+                throw re
+            } catch (re: Exception) {
+                throw e
+            }
+            account = relogged
+            SecureStore.saveAccount(relogged)
+            return queryAndStoreBalance(relogged)
+        }
+    }
+
+    private suspend fun queryAndStoreBalance(acc: Account): CardBalance {
+        val (bal, outid) = WanxiaoClient(acc.session, acc.key).queryBalance(acc)
+        balance = bal
+        if (outid.isNotEmpty() && account != null) {
+            val updated = account!!.copy(outid = outid)
+            account = updated
+            SecureStore.saveAccount(updated)
+        }
+        return bal
     }
 
     private suspend fun loadAll(acc: Account) {
