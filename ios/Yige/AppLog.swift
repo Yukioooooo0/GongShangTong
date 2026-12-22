@@ -229,8 +229,6 @@ final class AppLog: ObservableObject {
     /// - 完美校园服务端错误：结果码 + userFacingMessage（已去掉
     ///   登录失效文案里的上次登录信息尾巴）；
     /// - malformed 只记内部标签（命令名/阶段名，不含字段值）；
-    /// - 充值无付款目标记脱敏结构摘要（字段名 + extJson
-    ///   结构，不含签名/字段值全文）；
     /// - 网络错误记中文映射 + URLError 码；
     /// - 其他错误只认含中文的描述，否则记 NSError 域/码，
     ///   绝不原样记英文原文里可能夹带的参数。
@@ -257,16 +255,6 @@ final class AppLog: ObservableObject {
                 return "登录过期 \(leave.userFacingMessage ?? "")"
             default:
                 return leave.userFacingMessage ?? "请求失败"
-            }
-        }
-        if let recharge = error as? RechargeError {
-            switch recharge {
-            case .noPayTarget(let diagnostic):
-                let message = recharge.userFacingMessage
-                    ?? "暂时无法打开付款页，请稍后重试"
-                return diagnostic.isEmpty
-                    ? message
-                    : "\(message) 诊断摘要=\(String(diagnostic.prefix(440)))"
             }
         }
         if let bath = error as? BathError {

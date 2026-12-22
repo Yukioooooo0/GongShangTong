@@ -32,9 +32,11 @@ final class AppState: ObservableObject {
         }
     }
     private var waterContext: WanxiaoClient.WaterH5Context?
-    /// 充值字段已尝试静默重登补取（服务端仍不返回时不反复重登，
-    /// 用默认值继续查渠道）；退出/失效时清掉。
-    private var rechargeFieldsAttempted = false
+    /// 已发起充值跳转、等从官方完美校园返回后刷新余额（一次性）。
+    private var awaitingRechargeReturn = false
+    private var rechargeNoticeTask: Task<Void, Never>?
+    /// 充值跳转返回后的低调提示（最新余额），几秒后自动消失。
+    @Published var rechargeNotice: String?
     private var hotWaterPollTask: Task<Void, Never>?
     /// 热水轮询连续失败只记首条进日志，避免 5 秒一条刷满。
     private var hotWaterPollFailureLogged = false
@@ -129,7 +131,9 @@ final class AppState: ObservableObject {
         hotWaterError = nil
         hotWaterNotice = nil
         waterContext = nil
-        rechargeFieldsAttempted = false
+        awaitingRechargeReturn = false
+        rechargeNoticeTask?.cancel()
+        rechargeNotice = nil
         bluetoothBath.resetForLogout()
         UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
         errorMessage = "登录已失效，请重新登录"
@@ -148,7 +152,9 @@ final class AppState: ObservableObject {
         hotWaterError = nil
         hotWaterNotice = nil
         waterContext = nil
-        rechargeFieldsAttempted = false
+        awaitingRechargeReturn = false
+        rechargeNoticeTask?.cancel()
+        rechargeNotice = nil
         bluetoothBath.resetForLogout()
         UserDefaults.standard.removeObject(forKey: Self.hotWaterSessionKey)
     }
@@ -477,120 +483,128 @@ final class AppState: ObservableObject {
         errorMessage = nil
     }
 
-    // MARK: - 校园卡充值（第三方渠道）
+    // MARK: - 校园卡充值（跳转官方完美校园）
 
-    /// 充值字段（haveThirdPay/caskDesk/type）缺失时静默重登补取并落盘；
-    /// 字段齐全直接返回当前账号。未登录/重登失败抛中文错误。
-    private func ensureRechargeAccount() async throws -> Account {
-        guard var acc = account, isLoggedIn else {
-            throw WanxiaoError.server(code: "", message: "请先登录完美校园")
+    /// 登录响应没给充值入口时用的默认地址（官方充值页）。
+    static let defaultRechargeURLString =
+        "wanxiao://17wanxiao.com?page=chargeMoney"
+
+    /// 充值跳转地址：优先登录返回的入口，只认官方 App 的 scheme；
+    /// 缺失或不可用时用默认地址兜底并记全量日志（不记完整地址，
+    /// 防里面夹带参数）。
+    func officialRechargeURL() -> URL {
+        if let raw = account?.rechargeSeatURL,
+           let url = URL(string: raw),
+           url.scheme?.lowercased() == "wanxiao" {
+            return url
         }
-        if rechargeFieldsAttempted
-            || (acc.haveThirdPay != nil && acc.caskDesk != nil
-                && acc.rechargeIdType != nil) {
-            return acc
-        }
-        AppLog.shared.log(module: "充值", action: "补取充值字段",
-                          result: "字段缺失，静默重登补取")
-        let client = WanxiaoClient()
-        do {
-            guard try await client.relogin(account: &acc) else {
-                throw WanxiaoError.server(
-                    code: "", message: "登录状态已失效，请重新登录后再充值")
-            }
-        } catch let error as WanxiaoError where error.isAuthExpired {
-            markSessionExpired()
-            throw error
-        }
-        rechargeFieldsAttempted = true
-        account = acc
-        KeychainStore.save(acc)
-        return acc
+        AppLog.shared.log(
+            module: "充值", action: "跳转地址兜底",
+            result: account?.rechargeSeatURL == nil
+                ? "登录未返回充值入口，使用默认地址"
+                : "登录返回的充值入口不可用，使用默认地址")
+        // 默认地址是写死的合法 URL。
+        return URL(string: Self.defaultRechargeURLString)!
     }
 
-    /// 会话失效时静默重登后重试一次（查渠道可安全重试；下单只在
-    /// 服务端明确报登录失效——订单未创建——时才重试，网络错误不重试，
-    /// 防重复下单）。
-    private func withRechargeRetry<T>(
-        _ operation: (Account) async throws -> T
-    ) async throws -> T {
-        let acc = try await ensureRechargeAccount()
+    /// 开始打开官方完美校园充值页（打开前调用，防回前台时标记
+    /// 还没落上）：记日志，并等回前台刷新余额；打开失败由
+    /// markRechargeJumpFailed 清掉标记。
+    func markRechargeJumpStarted() {
+        awaitingRechargeReturn = true
+        let enabled = account?.rechargeSeatEnabled
+        AppLog.shared.log(
+            module: "充值", action: "跳转完美校园充值",
+            result: "打开官方充值页 入口启用="
+                + (enabled == nil ? "未知" : (enabled! ? "是" : "否")))
+    }
+
+    /// 没能打开官方 App（未安装等）：只记日志，提示由入口按钮弹窗。
+    func markRechargeJumpFailed() {
+        awaitingRechargeReturn = false
+        AppLog.shared.log(
+            module: "充值", action: "跳转完美校园充值",
+            result: "失败 没能打开官方应用（可能未安装）")
+    }
+
+    /// 回到前台时调用：此前发起过充值跳转才刷新校园卡余额，
+    /// 并低调提示最新余额；没发起过则什么都不做。
+    func handleForegroundAfterRechargeJump() async {
+        guard awaitingRechargeReturn else { return }
+        awaitingRechargeReturn = false
+        AppLog.shared.log(
+            module: "充值", action: "从官方充值页返回",
+            result: "开始刷新校园卡余额")
+        if let balance = await refreshCardBalance() {
+            showRechargeNotice(
+                "校园卡余额 ¥\(String(format: "%.2f", balance.total))")
+        } else if isLoggedIn {
+            // 失效时 markSessionExpired 已给提示，这里不重复打扰。
+            showRechargeNotice("暂时没刷新到最新余额，下拉可重试")
+        }
+    }
+
+    private func showRechargeNotice(_ text: String) {
+        rechargeNotice = text
+        rechargeNoticeTask?.cancel()
+        rechargeNoticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.rechargeNotice = nil
+        }
+    }
+
+    /// 只刷新校园卡余额（不刷水电/饮用水），成功返回最新余额；
+    /// 会话失效时静默重登重试一次，救不回来落到未登录状态。
+    func refreshCardBalance() async -> CardBalance? {
+        guard var acc = account, isLoggedIn else { return nil }
         do {
-            return try await operation(acc)
+            return try await queryAndStoreBalance(acc)
         } catch let error as WanxiaoError where error.isAuthExpired {
-            AppLog.shared.log(module: "充值", action: "会话失效",
-                              result: "静默重登后重试一次")
-            guard var fresh = account else { throw error }
-            let client = WanxiaoClient()
+            AppLog.shared.log(module: "充值", action: "刷新校园卡余额",
+                              result: "会话失效，静默重登后重试一次")
             do {
-                guard try await client.relogin(account: &fresh) else {
+                guard try await WanxiaoClient().relogin(account: &acc)
+                else {
                     markSessionExpired()
-                    throw error
+                    return nil
                 }
             } catch let reloginError as WanxiaoError
                 where reloginError.isAuthExpired {
                 markSessionExpired()
-                throw reloginError
+                return nil
+            } catch {
+                AppLog.shared.logError(module: "充值",
+                                       action: "刷新校园卡余额",
+                                       error: error)
+                return nil
             }
-            account = fresh
-            KeychainStore.save(fresh)
-            return try await operation(fresh)
-        }
-    }
-
-    func loadRechargeGateways() async throws -> [RechargeGateway] {
-        try await logged(
-            module: "充值", action: "查询充值渠道",
-            success: { gateways in
-                "成功 \(gateways.count)个："
-                    + gateways.map(\.name).joined(separator: "、")
-            }
-        ) {
-            try await withRechargeRetry { acc in
-                try await WanxiaoClient(session: acc.session, key: acc.key)
-                    .fetchRechargeGateways(account: acc)
-            }
-        }
-    }
-
-    func createRechargeOrder(gateway: RechargeGateway,
-                             amountText: String) async throws -> RechargeOrder {
-        try await logged(
-            module: "充值", action: "创建充值订单",
-            success: { order in
-                let target: String
-                switch order.target {
-                case .url: target = "收银台链接"
-                case .html: target = "收银台表单"
+            account = acc
+            KeychainStore.save(acc)
+            do {
+                return try await queryAndStoreBalance(acc)
+            } catch {
+                AppLog.shared.logError(module: "充值",
+                                       action: "刷新校园卡余额",
+                                       error: error)
+                if let wanxiao = error as? WanxiaoError,
+                   wanxiao.isAuthExpired {
+                    markSessionExpired()
                 }
-                return "成功 渠道=\(gateway.name) 金额=\(amountText)元 付款方式=\(target)"
-            }
-        ) {
-            try await withRechargeRetry { acc in
-                try await WanxiaoClient(session: acc.session, key: acc.key)
-                    .createRechargeOrder(account: acc, gateway: gateway,
-                                         amountText: amountText)
-            }
-        }
-    }
-
-    /// 只刷新校园卡余额（不刷水电/饮用水），成功返回最新余额。
-    func refreshCardBalance() async -> CardBalance? {
-        guard isLoggedIn else { return nil }
-        // 会话失效时静默重登重试一次（与查渠道/下单一致），
-        // 否则充值前查不到余额会被误判为不能充值、到账也核对不了。
-        let bal: CardBalance
-        let outid: String
-        do {
-            (bal, outid) = try await withRechargeRetry { acc in
-                try await WanxiaoClient(session: acc.session, key: acc.key)
-                    .queryBalance(account: acc)
+                return nil
             }
         } catch {
             AppLog.shared.logError(module: "充值",
                                    action: "刷新校园卡余额", error: error)
             return nil
         }
+    }
+
+    private func queryAndStoreBalance(_ acc: Account) async throws
+        -> CardBalance {
+        let (bal, outid) = try await WanxiaoClient(
+            session: acc.session, key: acc.key)
+            .queryBalance(account: acc)
         AppLog.shared.log(
             module: "充值", action: "刷新校园卡余额",
             result: "成功 余额=¥\(String(format: "%.2f", bal.total))")
@@ -601,31 +615,6 @@ final class AppState: ObservableObject {
             KeychainStore.save(updated)
         }
         return bal
-    }
-
-    /// 付款后核对到账：立即查一次，未到账再隔几秒重试，
-    /// 余额涨幅达到充值金额算到账。
-    /// 返回 (是否到账, 最新余额)；查询失败返回 (false, 当前已知余额)。
-    func checkRechargeArrival(balanceBefore: Double,
-                              amount: Double) async -> (arrived: Bool,
-                                                         balance: CardBalance?) {
-        AppLog.shared.log(
-            module: "充值", action: "核对到账",
-            result: "开始 充值前余额=¥\(String(format: "%.2f", balanceBefore)) 金额=¥\(String(format: "%.2f", amount))")
-        for delay in [0, 2, 4] as [UInt64] {
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-            }
-            guard let bal = await refreshCardBalance() else { continue }
-            if bal.total >= balanceBefore + amount - 0.01 {
-                AppLog.shared.log(module: "充值", action: "核对到账",
-                                  result: "已到账")
-                return (true, bal)
-            }
-        }
-        AppLog.shared.log(module: "充值", action: "核对到账",
-                          result: "暂未查到到账")
-        return (false, balance)
     }
 
     // MARK: - 请假平台

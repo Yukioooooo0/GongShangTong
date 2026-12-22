@@ -13,13 +13,11 @@ struct Account: Codable {
     var school: String
     var cardNo: String
     var outid: String?
-    // 校园卡第三方充值（登录响应 user 对象）：haveThirdPay 是否开通、
-    // caskDesk 收银台模式（下单带 type:"4"）、type 卡类型（下单 idType）。
-    // 全部可选：旧版本存下的账号没有这三个字段，解码不失败，
-    // 缺失时由 AppState 静默重登补取。
-    var haveThirdPay: Bool?
-    var caskDesk: Bool?
-    var rechargeIdType: Int?
+    // 校园卡充值跳转入口（登录响应 goRechargeSeat）：enabled 是否
+    // 启用、url 官方完美校园充值页地址。全部可选：旧版本存下的账号
+    // 没有这两个字段，解码不失败；缺失或不可用时跳转用默认地址兜底。
+    var rechargeSeatEnabled: Bool?
+    var rechargeSeatURL: String?
 }
 
 /// 请假平台账号（存 Keychain，密码不回显、不打日志）。
@@ -33,49 +31,6 @@ struct CardBalance {
     var subsidyFare: Double
     var total: Double { mainFare + subsidyFare }
     // 注意：lastFareDate 是后端刷新时间（约 60s 节流），不是消费时间，不展示（P1）。
-}
-
-// MARK: - 校园卡充值（第三方渠道，SY_CZ_NEW001 / SY_CZ002）
-
-/// 第三方充值渠道（SY_CZ_NEW001 的 gateways 一行）。
-/// name 用接口返回原样展示，不改名、不加后缀。
-struct RechargeGateway: Identifiable, Equatable {
-    var gatewayId: String
-    var name: String
-    var gatewayType: String
-    var payType: String
-    var isPrepay: Bool
-    var popupFlag: Bool
-    var iconURL: URL?
-
-    var id: String { gatewayId + "|" + gatewayType }
-}
-
-/// 下单后打开付款的方式：H5 收银台链接，或自动提交的表单 HTML。
-enum RechargePayTarget: Equatable {
-    case url(URL)
-    case html(String)
-}
-
-/// 一次下单的结果：只有付款目标。诊断信息不放这里，
-/// 避免任何内部字段被带到界面上。
-struct RechargeOrder {
-    var target: RechargePayTarget
-}
-
-/// 充值专属错误：errorDescription 是干净中文，可直接展示；
-/// diagnostic 是脱敏结构摘要，只进全量日志，绝不上屏。
-enum RechargeError: LocalizedError {
-    /// 下单成功但没解析出收银台入口。
-    case noPayTarget(diagnostic: String)
-
-    var errorDescription: String? {
-        switch self {
-        case .noPayTarget:
-            return "暂时无法打开付款页，请稍后重试；"
-                + "如已扣款请勿重复充值，先核对校园卡余额"
-        }
-    }
 }
 
 struct Meter {

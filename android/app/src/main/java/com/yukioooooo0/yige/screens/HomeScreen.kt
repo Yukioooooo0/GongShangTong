@@ -207,10 +207,15 @@ fun HomeScreen(state: AppState, onOpenAccount: () -> Unit, onLogin: () -> Unit) 
         }
     }
 
-    // 校园卡充值入口（余额旁）：未登录不显示，登录失效时自动收起。
-    if (showRecharge && loggedIn) {
-        RechargeSheet(state) { showRecharge = false }
-    }
+    // 校园卡充值（跳转版）：未登录不显示入口，登录失效时自动收起；
+    // 点击先居中确认，再打开官方完美校园充值页。
+    // 登录失效时清掉待弹的确认，免得重新登录后突然弹窗。
+    LaunchedEffect(loggedIn) { if (!loggedIn) showRecharge = false }
+    RechargeJumpDialogs(
+        state = state,
+        showConfirm = showRecharge && loggedIn,
+        onDismiss = { showRecharge = false },
+    )
 }
 
 @Composable

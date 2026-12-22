@@ -51,6 +51,7 @@ import com.yukioooooo0.yige.screens.LeaveScreen
 import com.yukioooooo0.yige.screens.LifeScreen
 import com.yukioooooo0.yige.screens.LoginSheet
 import com.yukioooooo0.yige.screens.TimetableScreen
+import com.yukioooooo0.yige.ui.InfoAlert
 import com.yukioooooo0.yige.ui.LocalTokens
 import com.yukioooooo0.yige.ui.ThemeStore
 import com.yukioooooo0.yige.ui.UpdateDialogs
@@ -100,6 +101,8 @@ fun RootView() {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 state.refreshLeave()
+                // 从官方完美校园充值页回来：自动刷新余额并提示最新余额。
+                state.onAppResumed()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -192,4 +195,13 @@ fun RootView() {
         }
     }
     UpdateDialogs(updateController)
+    // 充值返回后的余额提示（居中弹窗；与更新弹窗同时存在时本弹窗在上层，
+    // 关掉后更新弹窗仍在，不会被吞）。
+    state.rechargeNotice?.let { notice ->
+        InfoAlert(
+            title = "校园卡余额",
+            message = notice,
+            onDismiss = { state.rechargeNotice = null },
+        )
+    }
 }

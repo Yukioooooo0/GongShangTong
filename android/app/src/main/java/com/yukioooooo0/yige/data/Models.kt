@@ -15,25 +15,33 @@ data class Account(
     var school: String,
     var cardNo: String,
     var outid: String? = null,
-    // 充值相关登录字段（loginnew 返回）：haveThirdPay 是否开通第三方充值、
-    // caskDesk 是否收银台模式（下单带 type:"4"）、idType 即登录返回的 type。
-    // 旧账号存档没有这三个字段，为 null；充值前静默重登补取（AppState）。
-    var haveThirdPay: Boolean? = null,
-    var caskDesk: Boolean? = null,
-    var idType: Int? = null,
+    // 充值跳转入口（登录响应 goRechargeSeat 的 enabled/url）：充值走跳转版，
+    // 打开官方完美校园充值页付款，本 App 不再下单。旧账号存档没有这两个
+    // 字段，为 null；跳转时用默认入口兜底（见 rechargeJumpTarget）。
+    var rechargeJumpEnabled: Boolean? = null,
+    var rechargeJumpUrl: String? = null,
 ) {
-    /** 充值字段是否齐全；缺失时充值前先静默重登补取。 */
-    val hasRechargeFields: Boolean
-        get() = haveThirdPay != null && caskDesk != null && idType != null
+    /**
+     * 充值跳转目标：只认官方应用的 wanxiao scheme，登录响应没带、
+     * 或带的不是这个 scheme 时用默认入口兜底，绝不打开任意链接。
+     */
+    val rechargeJumpTarget: String
+        get() = rechargeJumpUrl?.trim()
+            ?.takeIf { it.startsWith("wanxiao://", ignoreCase = true) }
+            ?: DEFAULT_RECHARGE_JUMP_URL
+
+    /** 跳转目标是否来自登录响应（false = 走了默认兜底，跳转时记日志）。 */
+    val rechargeJumpFromLogin: Boolean
+        get() = rechargeJumpUrl?.trim()
+            ?.startsWith("wanxiao://", ignoreCase = true) == true
 
     fun toJson(): String = JSONObject().apply {
         put("mobile", mobile); put("deviceId", deviceId); put("session", session)
         put("key", key); put("token", token); put("userid", userid)
         put("name", name); put("customerid", customerid); put("school", school)
         put("cardNo", cardNo); put("outid", outid ?: JSONObject.NULL)
-        put("haveThirdPay", haveThirdPay ?: JSONObject.NULL)
-        put("caskDesk", caskDesk ?: JSONObject.NULL)
-        put("idType", idType ?: JSONObject.NULL)
+        put("rechargeJumpEnabled", rechargeJumpEnabled ?: JSONObject.NULL)
+        put("rechargeJumpUrl", rechargeJumpUrl ?: JSONObject.NULL)
     }.toString()
 
     companion object {
@@ -46,9 +54,9 @@ data class Account(
                 name = o.optString("name"), customerid = o.optInt("customerid"),
                 school = o.optString("school"), cardNo = o.optString("cardNo"),
                 outid = if (o.isNull("outid")) null else o.optString("outid").ifEmpty { null },
-                haveThirdPay = boolOrNull(o.opt("haveThirdPay")),
-                caskDesk = boolOrNull(o.opt("caskDesk")),
-                idType = intOrNull(o.opt("idType")),
+                rechargeJumpEnabled = boolOrNull(o.opt("rechargeJumpEnabled")),
+                rechargeJumpUrl = if (o.isNull("rechargeJumpUrl")) null
+                    else o.optString("rechargeJumpUrl").ifEmpty { null },
             )
         } catch (e: Exception) { null }
 
@@ -61,13 +69,6 @@ data class Account(
                 "false", "0" -> false
                 else -> null
             }
-            else -> null
-        }
-
-        fun intOrNull(value: Any?): Int? = when (value) {
-            is Number -> value.toInt()
-            is String -> value.trim().toIntOrNull()
-                ?: value.trim().toDoubleOrNull()?.toInt()
             else -> null
         }
     }
@@ -92,37 +93,14 @@ data class CardBalance(val mainFare: Double, val subsidyFare: Double) {
     // 注意：lastFareDate 是后端刷新时间，不是消费时间，不展示（文档 P1）。
 }
 
-// ---- 校园卡充值（第三方支付，只走银盛 H5 一条线）----
+// ---- 校园卡充值（跳转版）----
 
 /**
- * 充值渠道（SY_CZ_NEW001 的 gateways 项）。gatewayName 是接口原样名称
- * （如「银盛H5」），界面不改名；下单时 gateway_id/gateway_type/
- * isPrepay/popupflag 原样回传。
+ * 官方完美校园充值页的默认入口。登录响应没带充值入口时用它兜底；
+ * App 内下单付款已下线（平台只回支付参数、没有可打开的收银台页），
+ * 充值一律跳官方应用完成，回来自动刷新余额。
  */
-data class RechargeGateway(
-    val gatewayId: String,
-    val gatewayName: String,
-    val gatewayType: String,
-    val payType: String,
-    val isPrepay: Boolean,
-    val popupflag: Boolean,
-)
-
-/**
- * 下单（SY_CZ002）后解析出的收银台入口，形态不定，三种都接：
- * 直接链接、表单（action + 字段）、整段 HTML 表单页。
- * 链接可能是 https 收银台，也可能是 alipays:// 等外部 scheme，
- * 由界面层决定 WebView 打开还是交系统打开。
- */
-sealed interface RechargeCheckout {
-    data class Url(val url: String) : RechargeCheckout
-    data class Form(
-        val action: String,
-        val method: String,
-        val fields: List<Pair<String, String>>,
-    ) : RechargeCheckout
-    data class Html(val html: String) : RechargeCheckout
-}
+const val DEFAULT_RECHARGE_JUMP_URL = "wanxiao://17wanxiao.com?page=chargeMoney"
 
 data class Meter(
     val mac: String,

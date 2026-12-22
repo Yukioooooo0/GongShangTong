@@ -27,6 +27,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -191,10 +192,15 @@ fun LifeScreen(state: AppState, onLogin: () -> Unit) {
         }
     }
 
-    // 校园卡充值：未登录不显示入口，登录失效时自动收起。
-    if (showRecharge && loggedIn) {
-        RechargeSheet(state) { showRecharge = false }
-    }
+    // 校园卡充值（跳转版）：未登录不显示入口，登录失效时自动收起；
+    // 点击先居中确认，再打开官方完美校园充值页。
+    // 登录失效时清掉待弹的确认，免得重新登录后突然弹窗。
+    LaunchedEffect(loggedIn) { if (!loggedIn) showRecharge = false }
+    RechargeJumpDialogs(
+        state = state,
+        showConfirm = showRecharge && loggedIn,
+        onDismiss = { showRecharge = false },
+    )
 }
 
 /** 电费/水费大卡：大号数字 + ≈¥ + 20 格刻度条 + 今日/本月/预计可用 + 充足胶囊。 */

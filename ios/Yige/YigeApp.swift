@@ -25,6 +25,8 @@ struct YigeApp: App {
             } else if phase == .active {
                 // 回前台静默刷新请假：登录过期会在请求层自动重登，用户无感。
                 Task { await state.refreshLeave() }
+                // 刚从官方完美校园充值页回来：自动刷新校园卡余额。
+                Task { await state.handleForegroundAfterRechargeJump() }
             }
         }
     }
@@ -50,6 +52,8 @@ struct RootView: View {
                 .tabItem { Label("生活", systemImage: "bolt") }
         }
         .tint(Tokens.primary)
+        .overlay(alignment: .top) { rechargeNoticeBanner }
+        .animation(.easeInOut(duration: 0.25), value: state.rechargeNotice)
         .task {
             await state.refresh()
             await state.refreshLeave()
@@ -60,6 +64,32 @@ struct RootView: View {
             availableUpdate = await UpdateService.checkSilentlyIfDue()
         }
         .updateAlert(item: $availableUpdate)
+    }
+}
+
+/// 充值跳转返回后的低调横幅：显示最新校园卡余额，几秒后自动消失，
+/// 点按也可立即关掉，不打扰当前页面。
+extension RootView {
+    @ViewBuilder
+    var rechargeNoticeBanner: some View {
+        if let notice = state.rechargeNotice {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(Tokens.primary)
+                Text(notice)
+                    .font(.footnote.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(Tokens.textPrimary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Tokens.card, in: Capsule())
+            .overlay(Capsule().stroke(Tokens.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+            .padding(.top, 8)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .onTapGesture { state.rechargeNotice = nil }
+        }
     }
 }
 

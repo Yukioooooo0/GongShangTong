@@ -10,8 +10,8 @@ settings:
     # 版本号单点维护：主 App 与 Widget Extension 共同继承，保持一致。
     # 每发一版 CURRENT_PROJECT_VERSION 必须 +1（更新检查靠它比大小），
     # MARKETING_VERSION 按语义化版本递增。详见 README「版本与更新」。
-    MARKETING_VERSION: "1.4.1"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.4.2"
+    CURRENT_PROJECT_VERSION: "8"
 targets:
   Yige:
     type: application
@@ -45,6 +45,9 @@ targets:
               NSExceptionAllowsInsecureHTTPLoads: true
               NSIncludesSubdomains: false
         NSSupportsLiveActivities: true
+        # 充值跳转前 canOpenURL 判断官方完美校园是否已安装。
+        LSApplicationQueriesSchemes:
+          - wanxiao
         NSCameraUsageDescription: 扫码打开热水设备时需要使用相机扫描设备二维码
         NSBluetoothAlwaysUsageDescription: 连接浴室蓝牙水控终端开阀洗浴时需要使用蓝牙
         UIBackgroundModes:

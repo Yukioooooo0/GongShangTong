@@ -1,6 +1,9 @@
 package com.yukioooooo0.yige.data
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -105,7 +108,9 @@ class AppState(private val appContext: Context) {
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
         bleBath.reset()
-        prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
+        rechargeNotice = null
+        prefs.edit().remove(HOT_WATER_SESSION_KEY)
+            .remove(RECHARGE_JUMP_PENDING_KEY).apply()
         errorMessage = "登录已失效，请重新登录"
         AppLog.log("完美校园", "登录失效", "已落到未登录状态")
     }
@@ -115,7 +120,6 @@ class AppState(private val appContext: Context) {
 
     fun onLoggedIn(acc: Account) {
         AppLog.success("完美校园", "短信登录")
-        rechargeFieldsAttempted = false
         bleBath.reset()
         account = acc
         SecureStore.saveAccount(acc)
@@ -125,7 +129,6 @@ class AppState(private val appContext: Context) {
     }
 
     fun logout() {
-        rechargeFieldsAttempted = false
         SecureStore.clearAccount()
         account = null
         balance = null; elec = null; drinkingWater = null
@@ -134,8 +137,10 @@ class AppState(private val appContext: Context) {
         hotWaterError = null; hotWaterNotice = null
         waterContext = null
         bleBath.reset()
+        rechargeNotice = null
         // 全量日志由用户开关控制，不随退出登录清除（账号页可手动清空）。
-        prefs.edit().remove(HOT_WATER_SESSION_KEY).apply()
+        prefs.edit().remove(HOT_WATER_SESSION_KEY)
+            .remove(RECHARGE_JUMP_PENDING_KEY).apply()
         AppLog.log("完美校园", "退出登录")
     }
 
@@ -362,90 +367,106 @@ class AppState(private val appContext: Context) {
         }
     }
 
-    // ---- 校园卡充值（银盛 H5）----
+    // ---- 校园卡充值（跳转版：打开官方完美校园充值页）----
 
-    /** 本次登录已试过静默重登补充值字段（补不到也不反复重登换会话）。 */
-    private var rechargeFieldsAttempted = false
+    /** 从官方应用返回后要提示的文案（居中弹窗，RootView 展示）。 */
+    var rechargeNotice by mutableStateOf<String?>(null)
+
+    private var rechargeReturnRefreshing = false
 
     /**
-     * 充值前确保登录字段齐全：旧存档缺 haveThirdPay/caskDesk/idType 时
-     * 静默重登补取并落盘；重登也补不到就按默认值继续（idType 0、
-     * 不带 type）。登录失效则落到未登录状态并抛中文错误。
+     * 打开官方完美校园充值页。成功返回 null；打不开返回中文提示文案
+     * （界面居中弹窗展示）。跳转前记下待刷新标记并落盘（进程被杀
+     * 也能认），从官方应用回来时 onAppResumed 自动刷新余额。
+     * 入口链接本身不进日志，只记来源（登录响应/默认兜底）。
      */
-    private suspend fun ensureRechargeAccount(): Account {
+    fun launchRechargeJump(context: Context): String? {
         val acc = account
-        if (acc == null || !isLoggedIn) throw AppException("请先登录完美校园")
-        if (acc.hasRechargeFields || rechargeFieldsAttempted) return acc
-        val relogged = try {
-            WanxiaoClient(null, null).relogin(acc)
-        } catch (e: WanxiaoAuthExpiredException) {
-            AppLog.failure("充值", "静默重登补充字段", e)
-            markSessionExpired()
-            throw e
+        if (acc == null || !isLoggedIn) {
+            AppLog.log("充值", "打开完美校园充值页", "失败：未登录")
+            return "请先登录完美校园后再充值。"
         }
-        AppLog.success("充值", "静默重登补充字段")
-        // 重登成功（哪怕字段仍补不到）就不再反复重登换会话。
-        rechargeFieldsAttempted = true
-        account = relogged
-        SecureStore.saveAccount(relogged)
-        return relogged
+        val source = if (acc.rechargeJumpFromLogin) "登录响应" else "默认兜底"
+        val seatState = when (acc.rechargeJumpEnabled) {
+            true -> "已开启"; false -> "未开启"; null -> "未返回"
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(acc.rechargeJumpTarget))
+            .addCategory(Intent.CATEGORY_DEFAULT)
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        // 先确认有应用能打开（Manifest queries 已声明该 scheme 可见性）；
+        // 没装官方应用时给中文提示，不露系统英文错误。
+        if (context.packageManager.resolveActivity(intent, 0) == null) {
+            AppLog.log(
+                "充值", "打开完美校园充值页",
+                "失败：没有应用能打开充值入口（入口来源=$source，入口开关=$seatState）",
+            )
+            return "这台手机上好像还没装完美校园，请先安装官方应用后再充值。"
+        }
+        prefs.edit()
+            .putLong(RECHARGE_JUMP_PENDING_KEY, System.currentTimeMillis())
+            .apply()
+        return try {
+            context.startActivity(intent)
+            AppLog.success(
+                "充值", "打开完美校园充值页",
+                "入口来源=$source，入口开关=$seatState",
+            )
+            null
+        } catch (e: Exception) {
+            prefs.edit().remove(RECHARGE_JUMP_PENDING_KEY).apply()
+            AppLog.log(
+                "充值", "打开完美校园充值页",
+                "失败：打开充值入口出错（入口来源=$source，入口开关=$seatState）",
+            )
+            "没能打开完美校园充值页面，请确认已安装官方应用后重试。"
+        }
     }
 
     /**
-     * 会话失效时静默重登后重试一次（查渠道可安全重试；下单只在服务端
-     * 明确报登录失效——订单未创建——时才重试，网络错误不重试防重复下单）。
+     * 回到前台时调用：此前发起过充值跳转就自动刷新校园卡余额并提示
+     * 最新余额。标记一次性消费；超过 30 分钟的旧标记直接忽略，
+     * 免得隔天打开还弹余额。登录失效不弹余额提示，走既有未登录文案。
      */
-    private suspend fun <T> withRechargeRetry(
-        operation: suspend (Account) -> T,
-    ): T {
-        val acc = ensureRechargeAccount()
-        try {
-            return operation(acc)
-        } catch (e: WanxiaoAuthExpiredException) {
-            AppLog.log("充值", "登录失效", "静默重登后重试一次")
-            val fresh = account ?: throw e
-            val relogged = try {
-                WanxiaoClient(null, null).relogin(fresh)
-            } catch (re: WanxiaoAuthExpiredException) {
-                AppLog.failure("充值", "静默重登", re)
-                markSessionExpired()
-                throw re
+    fun onAppResumed() {
+        val pendingAt = prefs.getLong(RECHARGE_JUMP_PENDING_KEY, 0L)
+        if (pendingAt == 0L) return
+        prefs.edit().remove(RECHARGE_JUMP_PENDING_KEY).apply()
+        val elapsed = System.currentTimeMillis() - pendingAt
+        if (elapsed < 0 || elapsed > RECHARGE_JUMP_PENDING_TTL_MS) {
+            AppLog.log("充值", "返回后刷新余额", "跳过：充值跳转已过期")
+            return
+        }
+        if (!isLoggedIn) {
+            AppLog.log("充值", "返回后刷新余额", "跳过：未登录")
+            return
+        }
+        if (rechargeReturnRefreshing) return
+        rechargeReturnRefreshing = true
+        AppLog.log("充值", "从完美校园返回", "开始刷新校园卡余额")
+        scope.launch {
+            try {
+                val bal = refreshBalanceOnly()
+                rechargeNotice = "最新校园卡余额 ¥%.2f。".format(bal.total) +
+                    "如刚充值还没到账，请稍后下拉刷新核对。"
+                AppLog.success(
+                    "充值", "返回后刷新余额", "余额 ¥%.2f".format(bal.total),
+                )
+            } catch (e: Exception) {
+                if (e.userFacingMessage() == null) return@launch
+                AppLog.failure("充值", "返回后刷新余额", e)
+                if (e !is WanxiaoAuthExpiredException) {
+                    rechargeNotice = "暂时没能刷新余额，请下拉刷新核对到账情况。"
+                }
+            } finally {
+                rechargeReturnRefreshing = false
             }
-            AppLog.success("充值", "静默重登")
-            account = relogged
-            SecureStore.saveAccount(relogged)
-            return operation(relogged)
         }
-    }
-
-    /** 查银盛 H5 充值渠道（渠道名接口原样）。失败抛中文异常。 */
-    suspend fun rechargeGateway(): RechargeGateway = try {
-        withRechargeRetry { acc ->
-            WanxiaoClient(acc.session, acc.key).fetchRechargeGateway(acc)
-        }.also { AppLog.success("充值", "查询充值渠道") }
-    } catch (e: Exception) {
-        AppLog.failure("充值", "查询充值渠道", e)
-        throw e
-    }
-
-    /** 创建充值订单，返回收银台入口。失败抛中文异常。 */
-    suspend fun createRechargeOrder(
-        gateway: RechargeGateway,
-        amountText: String,
-    ): RechargeCheckout = try {
-        withRechargeRetry { acc ->
-            WanxiaoClient(acc.session, acc.key)
-                .createRechargeOrder(acc, gateway, amountText)
-        }.also {
-            AppLog.success("充值", "创建充值订单", "金额 $amountText 元")
-        }
-    } catch (e: Exception) {
-        AppLog.failure("充值", "创建充值订单", e)
-        throw e
     }
 
     /**
-     * 只刷新校园卡余额（充值后核对到账用，不连带水电/饮用水，
+     * 只刷新校园卡余额（从官方应用充值返回后核对到账用，不连带水电/饮用水，
      * 免得别的接口失败把余额核对也拖垮）。会话失效时静默重登重试一次。
      */
     suspend fun refreshBalanceOnly(): CardBalance {
@@ -646,5 +667,7 @@ class AppState(private val appContext: Context) {
     companion object {
         private const val HOT_WATER_SESSION_KEY = "hot-water-session"
         private const val HOT_WATER_TERMCODE_KEY = "hot-water-termcode"
+        private const val RECHARGE_JUMP_PENDING_KEY = "recharge-jump-pending-at"
+        private const val RECHARGE_JUMP_PENDING_TTL_MS = 30 * 60 * 1000L
     }
 }
