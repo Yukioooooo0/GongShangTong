@@ -1,22 +1,22 @@
 {
   "android": {
-    "versionCode": 7,
-    "versionName": "1.4.1",
-    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/app-debug.apk",
+    "versionCode": 8,
+    "versionName": "1.4.2",
+    "apkUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/app-debug.apk",
     "apkUrls": [
-      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/app-debug.apk",
-      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/app-debug.apk"
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/app-debug.apk",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/app-debug.apk"
     ],
-    "notes": "恢复 iOS 胶囊 Tab 与玻璃质感；新增全量日志（设置页开关，默认关）；修复洗浴时长显示错误；充值付款页解析加强，诊断信息不再上屏。"
+    "notes": "充值改为跳转官方完美校园充值页，付完返回自动刷新校园卡余额。"
   },
   "ios": {
-    "version": "1.4.1",
-    "build": 7,
-    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/Yige-unsigned.ipa",
+    "version": "1.4.2",
+    "build": 8,
+    "ipaUrl": "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/Yige-unsigned.ipa",
     "ipaUrls": [
-      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/Yige-unsigned.ipa",
-      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.1/Yige-unsigned.ipa"
+      "https://gh-proxy.com/https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/Yige-unsigned.ipa",
+      "https://github.com/Yukioooooo0/GongShangTong/releases/download/v1.4.2/Yige-unsigned.ipa"
     ],
-    "notes": "恢复 iOS 胶囊 Tab 与玻璃质感；新增全量日志（设置页开关，默认关）；修复洗浴时长显示错误；充值付款页解析加强，诊断信息不再上屏。"
+    "notes": "充值改为跳转官方完美校园充值页，付完返回自动刷新校园卡余额。"
   }
 }
